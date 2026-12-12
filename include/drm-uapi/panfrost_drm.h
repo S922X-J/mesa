@@ -51,6 +51,48 @@ extern "C" {
 
 #define PANFROST_JD_REQ_FS (1 << 0)
 #define PANFROST_JD_REQ_CYCLE_COUNT (1 << 1)
+
+/**
+ * enum drm_panfrost_sync_op_flags - Synchronization operation flags.
+ */
+enum drm_panfrost_sync_op_flags {
+	/** @DRM_PANFROST_SYNC_OP_HANDLE_TYPE_MASK: Synchronization handle type mask. */
+	DRM_PANFROST_SYNC_OP_HANDLE_TYPE_MASK = 0xff,
+
+	/** @DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ: Binary syncobj handle. */
+	DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ = 0,
+
+	/**
+	 * @DRM_PANFROST_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ: Timeline syncobj
+	 * handle.
+	 */
+	DRM_PANFROST_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ = 1,
+
+	/** @DRM_PANFROST_SYNC_OP_WAIT: Wait operation. */
+	DRM_PANFROST_SYNC_OP_WAIT = 0 << 31,
+
+	/** @DRM_PANFROST_SYNC_OP_SIGNAL: Signal operation. */
+	DRM_PANFROST_SYNC_OP_SIGNAL = (int)(1u << 31),
+};
+
+/**
+ * struct drm_panfrost_sync_op - Synchronization operation.
+ */
+struct drm_panfrost_sync_op {
+	/** @flags: Combination of enum drm_panfrost_sync_op_flags values. */
+	__u32 flags;
+
+	/** @handle: Syncobj handle. */
+	__u32 handle;
+
+	/**
+	 * @timeline_value: Timeline point. Must be zero when
+	 * (flags & DRM_PANFROST_SYNC_OP_HANDLE_TYPE_MASK) !=
+	 * DRM_PANFROST_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ.
+	 */
+	__u64 timeline_value;
+};
+
 /**
  * struct drm_panfrost_submit - ioctl argument for submitting commands to the 3D
  * engine.
@@ -99,6 +141,20 @@ struct drm_panfrost_submit {
 	 * @pad: Padding field. Must be zero.
 	 */
 	__u32 pad;
+	/**
+	 * @syncs: Optional pointer to an array of struct drm_panfrost_sync_op
+	 * for binary and timeline syncobj waits and signals.
+	 */
+	__u64 syncs;
+	/**
+	 * @sync_count: Number of entries in @syncs.
+	 */
+	__u32 sync_count;
+	/**
+	 * @sync_stride: Size in bytes of each entry in @syncs (must be at least
+	 * sizeof(struct drm_panfrost_sync_op) when @sync_count is non-zero).
+	 */
+	__u32 sync_stride;
 };
 
 /**
@@ -125,11 +181,13 @@ struct drm_panfrost_wait_bo {
 };
 
 /* Valid flags to pass to drm_panfrost_create_bo.
- * PANFROST_BO_WB_MMAP can't be set if PANFROST_BO_HEAP is.
+ * PANFROST_BO_WB_MMAP and PANFROST_BO_CONTIG can't be set if PANFROST_BO_HEAP
+ * is.
  */
 #define PANFROST_BO_NOEXEC	1
 #define PANFROST_BO_HEAP	2
 #define PANFROST_BO_WB_MMAP	4
+#define PANFROST_BO_CONTIG	8
 
 /**
  * struct drm_panfrost_create_bo - ioctl argument for creating Panfrost BOs.
