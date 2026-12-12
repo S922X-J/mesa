@@ -121,6 +121,20 @@ panvk_queue_prepare_batch(struct panvk_gpu_queue *queue,
 
    /* Reset the batch if it's already been issued */
    if (batch->issued) {
+      /* Mali JM hardware mutates job descriptor headers (exception_status)
+       * and tiler descriptors in-place during execution. Wait for prior work
+       * on this queue (JM exposes a single GPU queue per device) to complete
+       * before resetting descriptors on the CPU; otherwise pipelined reuse
+       * (e.g. SIMULTANEOUS_USE_BIT or back-to-back submits without a host
+       * vkQueueWaitIdle) races with the in-flight job and triggers
+       * DATA_INVALID_FAULT.
+       */
+      ASSERTED int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1,
+                                            INT64_MAX,
+                                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                            NULL);
+      assert(!ret);
+
       util_dynarray_foreach(&batch->jobs, void *, job)
          memset((*job), 0, 4 * 4);
 
