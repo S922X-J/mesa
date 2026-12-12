@@ -61,7 +61,6 @@ jobs:
             libelf-dev \
             libexpat1-dev \
             libllvmspirvlib-18-dev \
-            libspirv-tools-dev \
             libvulkan-dev \
             libwayland-bin \
             libwayland-dev \
