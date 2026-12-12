@@ -27,21 +27,94 @@
 #include "vk_drm_syncobj.h"
 #include "vk_framebuffer.h"
 
+#include "util/stack_array.h"
+
 #include "kmod/pan_kmod.h"
 
 #include "drm-uapi/panfrost_drm.h"
 
+static inline struct drm_panfrost_sync_op
+panvk_sync_op_from_vk_sync(struct vk_sync *sync, uint64_t value,
+                           bool is_signal)
+{
+   assert(vk_sync_type_is_drm_syncobj(sync->type));
+   const struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
+   const bool is_tl = (sync->flags & VK_SYNC_IS_TIMELINE) != 0;
+
+   return (struct drm_panfrost_sync_op){
+      .flags = (is_signal ? DRM_PANFROST_SYNC_OP_SIGNAL
+                          : DRM_PANFROST_SYNC_OP_WAIT) |
+               (is_tl ? DRM_PANFROST_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ
+                      : DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ),
+      .handle = sobj->syncobj,
+      .timeline_value = is_tl ? value : 0,
+   };
+}
+
 static void
-panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
-                         struct panvk_cmd_buffer *cmdbuf,
-                         struct panvk_batch *batch, uint32_t *bos,
-                         unsigned nr_bos, uint32_t *in_fences,
-                         unsigned nr_in_fences)
+panvk_queue_submit_jc(struct panvk_gpu_queue *queue,
+                      struct panvk_cmd_buffer *cmdbuf, uint64_t jc,
+                      uint32_t requirements, const uint32_t *bos,
+                      unsigned nr_bos, const uint32_t *in_fences,
+                      unsigned nr_in_fences,
+                      const struct drm_panfrost_sync_op *sync_ops,
+                      uint32_t nr_sync_ops)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
    ASSERTED int ret;
+
+   struct drm_panfrost_submit submit = {
+      .bo_handles = (uintptr_t)bos,
+      .bo_handle_count = nr_bos,
+      .jc = jc,
+      .requirements = requirements,
+   };
+
+   if (sync_ops) {
+      submit.syncs = (uintptr_t)sync_ops;
+      submit.sync_count = nr_sync_ops;
+      submit.sync_stride = sizeof(*sync_ops);
+   } else {
+      submit.in_syncs = (uintptr_t)in_fences;
+      submit.in_sync_count = nr_in_fences;
+      submit.out_sync = queue->sync;
+   }
+
+   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+   assert(!ret);
+
+   if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+      ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1,
+                               INT64_MAX, 0, NULL);
+      assert(!ret);
+
+      /* If we want to read the descriptors back, we need to invalidate the
+       * whole desc pool, otherwise we might end up with stale data. */
+      panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
+      pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+   }
+
+   if (PANVK_DEBUG(TRACE)) {
+      pandecode_jc(dev->debug.decode_ctx, jc,
+                   phys_dev->kmod.dev->props.gpu_id);
+   }
+
+   if (PANVK_DEBUG(DUMP))
+      pandecode_dump_mappings(dev->debug.decode_ctx);
+
+   if (PANVK_DEBUG(SYNC))
+      pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
+                               phys_dev->kmod.dev->props.gpu_id);
+}
+
+static void
+panvk_queue_prepare_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_batch *batch)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
    /* Reset the batch if it's already been issued */
    if (batch->issued) {
@@ -67,90 +140,186 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
    /* Flush pending synchronization requests before submitting the job, to
     * make sure things are GPU-visible. */
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+}
+
+static void
+panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                         struct panvk_cmd_buffer *cmdbuf,
+                         struct panvk_batch *batch, uint32_t *bos,
+                         unsigned nr_bos, uint32_t *in_fences,
+                         unsigned nr_in_fences)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+   panvk_queue_prepare_batch(queue, cmdbuf, batch);
 
    if (batch->vtc_jc.first_job) {
-      struct drm_panfrost_submit submit = {
-         .bo_handles = (uintptr_t)bos,
-         .bo_handle_count = nr_bos,
-         .in_syncs = (uintptr_t)in_fences,
-         .in_sync_count = nr_in_fences,
-         .out_sync = queue->sync,
-         .jc = batch->vtc_jc.first_job,
-      };
-
-      ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
-      assert(!ret);
-
-      if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
-         ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
-                                  INT64_MAX, 0, NULL);
-         assert(!ret);
-
-         /* If we want to read the descriptors back, we need to invalidate the
-          * whole desc pool, otherwise we might end up with stale data. */
-         panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
-         pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
-      }
-
-      if (PANVK_DEBUG(TRACE)) {
-         pandecode_jc(dev->debug.decode_ctx, batch->vtc_jc.first_job,
-                      phys_dev->kmod.dev->props.gpu_id);
-      }
-
-      if (PANVK_DEBUG(DUMP))
-         pandecode_dump_mappings(dev->debug.decode_ctx);
-
-      if (PANVK_DEBUG(SYNC))
-         pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
-                                  phys_dev->kmod.dev->props.gpu_id);
+      panvk_queue_submit_jc(queue, cmdbuf, batch->vtc_jc.first_job, 0,
+                            bos, nr_bos, in_fences, nr_in_fences, NULL, 0);
    }
 
    if (batch->frag_jc.first_job) {
-      struct drm_panfrost_submit submit = {
-         .bo_handles = (uintptr_t)bos,
-         .bo_handle_count = nr_bos,
-         .out_sync = queue->sync,
-         .jc = batch->frag_jc.first_job,
-         .requirements = PANFROST_JD_REQ_FS,
-      };
+      const uint32_t *frag_in =
+         batch->vtc_jc.first_job ? &queue->sync : in_fences;
+      unsigned nr_frag_in = batch->vtc_jc.first_job ? 1 : nr_in_fences;
 
-      if (batch->vtc_jc.first_job) {
-         submit.in_syncs = (uintptr_t)(&queue->sync);
-         submit.in_sync_count = 1;
-      } else {
-         submit.in_syncs = (uintptr_t)in_fences;
-         submit.in_sync_count = nr_in_fences;
-      }
-
-      ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
-      assert(!ret);
-      if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
-         ret = pan_kmod_sync_wait(dev->kmod.dev, &submit.out_sync, 1,
-                                  INT64_MAX, 0, NULL);
-         assert(!ret);
-
-         /* If we want to read the descriptors back, we need to invalidate the
-          * whole desc pool, otherwise we might end up with stale data. */
-         panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
-         pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
-      }
-
-      if (PANVK_DEBUG(TRACE))
-         pandecode_jc(dev->debug.decode_ctx, batch->frag_jc.first_job,
-                      phys_dev->kmod.dev->props.gpu_id);
-
-      if (PANVK_DEBUG(DUMP))
-         pandecode_dump_mappings(dev->debug.decode_ctx);
-
-      if (PANVK_DEBUG(SYNC))
-         pandecode_abort_on_fault(dev->debug.decode_ctx, submit.jc,
-                                  phys_dev->kmod.dev->props.gpu_id);
+      panvk_queue_submit_jc(queue, cmdbuf, batch->frag_jc.first_job,
+                            PANFROST_JD_REQ_FS, bos, nr_bos, frag_in,
+                            nr_frag_in, NULL, 0);
    }
 
    if (PANVK_DEBUG(TRACE))
       pandecode_next_frame(dev->debug.decode_ctx);
 
    batch->issued = true;
+}
+
+static void
+panvk_queue_submit_batch_sync_ops(struct panvk_gpu_queue *queue,
+                                  struct panvk_cmd_buffer *cmdbuf,
+                                  struct panvk_batch *batch,
+                                  const struct vk_queue_submit *submit,
+                                  const uint32_t *bos, unsigned nr_bos,
+                                  uint32_t *jc_idx, uint32_t total_jcs,
+                                  bool *waits_consumed,
+                                  bool signal_on_last_jc)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const uint32_t max_event_ops =
+      util_dynarray_num_elements(&batch->event_ops, struct panvk_cmd_event_op);
+
+   panvk_queue_prepare_batch(queue, cmdbuf, batch);
+
+   const uint64_t jcs[2] = {
+      batch->vtc_jc.first_job,
+      batch->frag_jc.first_job,
+   };
+   const uint32_t reqs[2] = {
+      0,
+      PANFROST_JD_REQ_FS,
+   };
+   bool first_in_batch = true;
+
+   for (unsigned k = 0; k < 2; k++) {
+      if (!jcs[k])
+         continue;
+
+      const bool attach_waits = !(*waits_consumed);
+      const bool is_last_jc = (*jc_idx == total_jcs - 1);
+      const bool attach_signals = is_last_jc && signal_on_last_jc;
+      const uint32_t max_sync_ops =
+         2 + (attach_waits ? submit->wait_count : 0) +
+         (first_in_batch ? max_event_ops : 0) +
+         (attach_signals ? submit->signal_count : 0);
+
+      STACK_ARRAY(struct drm_panfrost_sync_op, sync_ops, max_sync_ops);
+      uint32_t nr_sync_ops = 0;
+
+      sync_ops[nr_sync_ops++] = (struct drm_panfrost_sync_op){
+         .flags = DRM_PANFROST_SYNC_OP_WAIT |
+                  DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ,
+         .handle = queue->sync,
+      };
+
+      if (attach_waits) {
+         for (uint32_t i = 0; i < submit->wait_count; i++) {
+            sync_ops[nr_sync_ops++] = panvk_sync_op_from_vk_sync(
+               submit->waits[i].sync, submit->waits[i].wait_value, false);
+         }
+         *waits_consumed = true;
+      }
+
+      if (first_in_batch) {
+         util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op,
+                               op) {
+            if (op->type == PANVK_EVENT_OP_WAIT) {
+               sync_ops[nr_sync_ops++] = (struct drm_panfrost_sync_op){
+                  .flags = DRM_PANFROST_SYNC_OP_WAIT |
+                           DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ,
+                  .handle = op->event->syncobj,
+               };
+            }
+         }
+      }
+
+      sync_ops[nr_sync_ops++] = (struct drm_panfrost_sync_op){
+         .flags = DRM_PANFROST_SYNC_OP_SIGNAL |
+                  DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ,
+         .handle = queue->sync,
+      };
+
+      if (attach_signals) {
+         for (uint32_t i = 0; i < submit->signal_count; i++) {
+            sync_ops[nr_sync_ops++] = panvk_sync_op_from_vk_sync(
+               submit->signals[i].sync, submit->signals[i].signal_value, true);
+         }
+      }
+
+      assert(nr_sync_ops <= max_sync_ops);
+      panvk_queue_submit_jc(queue, cmdbuf, jcs[k], reqs[k], bos, nr_bos,
+                            NULL, 0, sync_ops, nr_sync_ops);
+      STACK_ARRAY_FINISH(sync_ops);
+
+      first_in_batch = false;
+      (*jc_idx)++;
+   }
+
+   if (PANVK_DEBUG(TRACE))
+      pandecode_next_frame(dev->debug.decode_ctx);
+
+   batch->issued = true;
+}
+
+static VkResult
+panvk_queue_fold_event_waits(struct panvk_gpu_queue *queue,
+                             struct panvk_batch *batch,
+                             struct vk_drm_syncobj *q_sobj)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const uint32_t max_event_ops =
+      util_dynarray_num_elements(&batch->event_ops, struct panvk_cmd_event_op);
+
+   if (!max_event_ops)
+      return VK_SUCCESS;
+
+   STACK_ARRAY(struct vk_drm_syncobj, ev_sobjs, max_event_ops);
+   STACK_ARRAY(struct vk_sync_wait, waits, 1 + max_event_ops);
+   uint32_t nr_waits = 0;
+
+   waits[nr_waits++] = (struct vk_sync_wait){
+      .sync = &q_sobj->base,
+   };
+
+   uint32_t ev_idx = 0;
+   util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
+      if (op->type != PANVK_EVENT_OP_WAIT)
+         continue;
+
+      ev_sobjs[ev_idx] = (struct vk_drm_syncobj){
+         .base = {
+            .type = q_sobj->base.type,
+            .flags = VK_SYNC_IS_SHAREABLE,
+         },
+         .syncobj = op->event->syncobj,
+      };
+      waits[nr_waits++] = (struct vk_sync_wait){
+         .sync = &ev_sobjs[ev_idx].base,
+      };
+      ev_idx++;
+   }
+
+   VkResult result = VK_SUCCESS;
+   if (ev_idx > 0) {
+      struct vk_sync_signal q_sig = {
+         .sync = &q_sobj->base,
+      };
+      result = vk_drm_syncobj_copy_payloads(&dev->vk, nr_waits, waits, 1,
+                                            &q_sig);
+   }
+
+   STACK_ARRAY_FINISH(waits);
+   STACK_ARRAY_FINISH(ev_sobjs);
+   return result;
 }
 
 static void
@@ -235,17 +404,144 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 {
    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   const bool has_timeline_sync =
+      pan_kmod_driver_version_at_least(&dev->kmod.dev->driver, 1, 7);
 
-   unsigned nr_semaphores = submit->wait_count + 1;
-   uint32_t semaphores[nr_semaphores];
+   struct vk_drm_syncobj q_sobj = {
+      .base = {
+         .type = &phys_dev->drm_syncobj_type,
+         .flags = VK_SYNC_IS_SHAREABLE,
+      },
+      .syncobj = queue->sync,
+   };
 
-   semaphores[0] = queue->sync;
-   for (unsigned i = 0; i < submit->wait_count; i++) {
-      assert(vk_sync_type_is_drm_syncobj(submit->waits[i].sync->type));
-      struct vk_drm_syncobj *syncobj =
-         vk_sync_as_drm_syncobj(submit->waits[i].sync);
+   uint32_t total_jcs = 0;
+   bool trailing_event_wait = false;
+   bool has_event_ops = false;
 
-      semaphores[i + 1] = syncobj->syncobj;
+   for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+
+      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         const uint32_t batch_jcs =
+            (batch->vtc_jc.first_job ? 1 : 0) +
+            (batch->frag_jc.first_job ? 1 : 0);
+
+         total_jcs += batch_jcs;
+         if (batch_jcs > 0)
+            trailing_event_wait = false;
+
+         if (util_dynarray_num_elements(&batch->event_ops,
+                                        struct panvk_cmd_event_op) > 0) {
+            has_event_ops = true;
+            if (batch_jcs == 0) {
+               util_dynarray_foreach(&batch->event_ops,
+                                     struct panvk_cmd_event_op, op) {
+                  if (op->type == PANVK_EVENT_OP_WAIT) {
+                     trailing_event_wait = true;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* Handle 0-JC submits (wait/signal-only or empty command buffers) without
+    * issuing an empty GPU job (panfrost rejects jc == 0 with -EINVAL) and
+    * without dropping wait dependencies.
+    */
+   if (total_jcs == 0) {
+      VkResult result = VK_SUCCESS;
+
+      if (!has_event_ops) {
+         if (submit->wait_count == 0 && submit->signal_count == 0)
+            return VK_SUCCESS;
+
+         const uint32_t nr_waits = 1 + submit->wait_count;
+         const uint32_t nr_signals =
+            (submit->wait_count > 0 ? 1 : 0) + submit->signal_count;
+
+         STACK_ARRAY(struct vk_sync_wait, waits, nr_waits);
+         STACK_ARRAY(struct vk_sync_signal, signals, nr_signals);
+
+         waits[0] = (struct vk_sync_wait){ .sync = &q_sobj.base };
+         if (submit->wait_count > 0) {
+            memcpy(&waits[1], submit->waits,
+                   submit->wait_count * sizeof(*waits));
+         }
+
+         uint32_t sig_idx = 0;
+         if (submit->wait_count > 0)
+            signals[sig_idx++] = (struct vk_sync_signal){ .sync = &q_sobj.base };
+         if (submit->signal_count > 0) {
+            memcpy(&signals[sig_idx], submit->signals,
+                   submit->signal_count * sizeof(*signals));
+         }
+
+         result = vk_drm_syncobj_copy_payloads(&dev->vk, nr_waits, waits,
+                                               nr_signals, signals);
+         STACK_ARRAY_FINISH(signals);
+         STACK_ARRAY_FINISH(waits);
+         return result;
+      }
+
+      if (submit->wait_count > 0) {
+         const uint32_t nr_waits = 1 + submit->wait_count;
+         STACK_ARRAY(struct vk_sync_wait, waits, nr_waits);
+
+         waits[0] = (struct vk_sync_wait){ .sync = &q_sobj.base };
+         memcpy(&waits[1], submit->waits, submit->wait_count * sizeof(*waits));
+
+         struct vk_sync_signal q_sig = { .sync = &q_sobj.base };
+         result = vk_drm_syncobj_copy_payloads(&dev->vk, nr_waits, waits, 1,
+                                               &q_sig);
+         STACK_ARRAY_FINISH(waits);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+
+      for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
+         struct panvk_cmd_buffer *cmdbuf =
+            container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+
+         list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+            result = panvk_queue_fold_event_waits(queue, batch, &q_sobj);
+            if (result != VK_SUCCESS)
+               return result;
+            panvk_signal_event_syncobjs(queue, batch);
+         }
+      }
+
+      if (submit->signal_count > 0) {
+         struct vk_sync_wait q_wait = { .sync = &q_sobj.base };
+         result = vk_drm_syncobj_copy_payloads(&dev->vk, 1, &q_wait,
+                                               submit->signal_count,
+                                               submit->signals);
+      }
+
+      return result;
+   }
+
+   const bool signal_on_last_jc = has_timeline_sync && !trailing_event_wait;
+   bool waits_consumed = (submit->wait_count == 0);
+   uint32_t jc_idx = 0;
+
+   unsigned nr_semaphores = has_timeline_sync ? 0 : (submit->wait_count + 1);
+   STACK_ARRAY(uint32_t, semaphores, MAX2(nr_semaphores, 1u));
+
+   if (!has_timeline_sync) {
+      semaphores[0] = queue->sync;
+      for (unsigned i = 0; i < submit->wait_count; i++) {
+         assert(vk_sync_type_is_drm_syncobj(submit->waits[i].sync->type));
+         struct vk_drm_syncobj *syncobj =
+            vk_sync_as_drm_syncobj(submit->waits[i].sync);
+
+         semaphores[i + 1] = syncobj->syncobj;
+      }
    }
 
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
@@ -253,6 +549,36 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
 
       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         if (!batch->vtc_jc.first_job && !batch->frag_jc.first_job) {
+            if (!waits_consumed &&
+                util_dynarray_num_elements(&batch->event_ops,
+                                           struct panvk_cmd_event_op) > 0) {
+               const uint32_t nr_waits = 1 + submit->wait_count;
+               STACK_ARRAY(struct vk_sync_wait, waits, nr_waits);
+
+               waits[0] = (struct vk_sync_wait){ .sync = &q_sobj.base };
+               memcpy(&waits[1], submit->waits,
+                      submit->wait_count * sizeof(*waits));
+
+               struct vk_sync_signal q_sig = { .sync = &q_sobj.base };
+               VkResult w_res = vk_drm_syncobj_copy_payloads(&dev->vk, nr_waits,
+                                                             waits, 1, &q_sig);
+               STACK_ARRAY_FINISH(waits);
+               if (w_res != VK_SUCCESS) {
+                  STACK_ARRAY_FINISH(semaphores);
+                  return w_res;
+               }
+               waits_consumed = true;
+            }
+            VkResult ev_res = panvk_queue_fold_event_waits(queue, batch, &q_sobj);
+            if (ev_res != VK_SUCCESS) {
+               STACK_ARRAY_FINISH(semaphores);
+               return ev_res;
+            }
+            panvk_signal_event_syncobjs(queue, batch);
+            continue;
+         }
+
          /* FIXME: should be done at the batch level */
          unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
                            panvk_pool_num_bos(&cmdbuf->varying_pool) +
@@ -297,20 +623,40 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
             }
          }
 
-         unsigned nr_in_fences = 0;
-         unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
-            &batch->event_ops, struct panvk_cmd_event_op);
-         uint32_t in_fences[nr_semaphores + max_wait_event_syncobjs];
-         memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
-         nr_in_fences += nr_semaphores;
+         if (has_timeline_sync) {
+            panvk_queue_submit_batch_sync_ops(queue, cmdbuf, batch, submit,
+                                              bos, nr_bos, &jc_idx, total_jcs,
+                                              &waits_consumed,
+                                              signal_on_last_jc);
+         } else {
+            unsigned nr_in_fences = 0;
+            unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
+               &batch->event_ops, struct panvk_cmd_event_op);
+            uint32_t in_fences[nr_semaphores + max_wait_event_syncobjs];
+            memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
+            nr_in_fences += nr_semaphores;
 
-         panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+            panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
-         panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
-                                  nr_in_fences);
+            panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
+                                     in_fences, nr_in_fences);
+         }
 
          panvk_signal_event_syncobjs(queue, batch);
       }
+   }
+
+   STACK_ARRAY_FINISH(semaphores);
+
+   if (has_timeline_sync) {
+      assert(jc_idx == total_jcs);
+      if (!signal_on_last_jc && submit->signal_count > 0) {
+         struct vk_sync_wait q_wait = { .sync = &q_sobj.base };
+         return vk_drm_syncobj_copy_payloads(&dev->vk, 1, &q_wait,
+                                             submit->signal_count,
+                                             submit->signals);
+      }
+      return VK_SUCCESS;
    }
 
    /* Transfer the out fence to signal semaphores */
@@ -383,28 +729,5 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
 VkResult
 panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
 {
-   return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
-{
-   VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-
-   /* we need to use vk_common_QueueWaitIdle if we ever go threaded */
-   assert(queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED);
-
-   if (vk_device_is_lost(&dev->vk)) {
-      /* Check printf buffer one more time before exiting */
-      u_printf_with_ctx(stdout, &dev->printf.ctx);
-      return VK_ERROR_DEVICE_LOST;
-   }
-
-   ASSERTED int ret = pan_kmod_sync_wait(dev->kmod.dev, &queue->sync, 1,
-                                         INT64_MAX,
-                                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-   assert(!ret);
-
    return VK_SUCCESS;
 }

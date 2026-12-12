@@ -325,7 +325,9 @@ get_device_sync_types(struct panvk_physical_device *device,
 
    device->sync_types[sync_type_count++] = &device->drm_syncobj_type;
 
-   if (arch >= 10) {
+   if (arch >= 10 ||
+       (pan_kmod_driver_version_at_least(&device->kmod.dev->driver, 1, 7) &&
+        (device->drm_syncobj_type.features & VK_SYNC_FEATURE_TIMELINE))) {
       assert(device->drm_syncobj_type.features & VK_SYNC_FEATURE_TIMELINE);
    } else {
       /* We don't support timelines in the uAPI yet and we don't want it getting
