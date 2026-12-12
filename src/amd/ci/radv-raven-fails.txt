@@ -1,0 +1,2 @@
+dEQP-VK.wsi.direct.colorspace.basic,Fail
+dEQP-VK.wsi.direct.colorspace.hdr,Fail

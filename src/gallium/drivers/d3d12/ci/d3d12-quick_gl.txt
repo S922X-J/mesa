@@ -1,0 +1,56 @@
+spec@!opengl 1.0@gl-1.0-beginend-coverage,Fail
+spec@!opengl 1.0@gl-1.0-beginend-coverage@glFlush,Fail
+spec@!opengl 1.1@line-smooth-coverage,Fail
+spec@!opengl 1.1@line-smooth-stipple,Fail
+spec@!opengl 1.1@linestipple,Fail
+spec@!opengl 1.1@linestipple@Factor 2x,Fail
+spec@!opengl 1.1@linestipple@Factor 3x,Fail
+spec@!opengl 1.1@linestipple@Line loop,Fail
+spec@!opengl 1.1@linestipple@Line strip,Fail
+spec@!opengl 1.1@linestipple@Restarting lines within a single Begin-End block,Fail
+spec@!opengl 1.1@polygon-mode-offset,Fail
+spec@!opengl 1.1@polygon-mode-offset@config 4: Expected white pixel on bottom edge,Fail
+spec@!opengl 1.1@polygon-mode-offset@config 4: Expected white pixel on left edge,Fail
+spec@!opengl 1.1@polygon-mode-offset@config 4: Expected white pixel on right edge,Fail
+spec@!opengl 1.1@polygon-mode-offset@config 4: Expected white pixel on top edge,Fail
+spec@!opengl 1.1@polygon-offset,Fail
+spec@!opengl 1.1@windowoverlap,Missing
+spec@!opengl 3.0@sampler-cube-shadow,Fail
+spec@!opengl 3.2@gl-3.2-adj-prims cull-back pv-last,Fail
+spec@!opengl 3.2@gl-3.2-adj-prims cull-front pv-last,Fail
+spec@!opengl 3.2@gl-3.2-adj-prims line cull-back pv-last,Fail
+spec@!opengl 3.2@gl-3.2-adj-prims line cull-front pv-last,Fail
+spec@!opengl 3.2@gl-3.2-adj-prims pv-last,Fail
+spec@arb_framebuffer_object@fbo-blit-scaled-linear,Fail
+spec@arb_get_program_binary@restore-sso-program,Fail
+spec@arb_sample_shading@arb_sample_shading-builtin-gl-sample-mask-mrt-alpha-to-coverage,Fail
+spec@arb_seamless_cube_map@arb_seamless_cubemap,Fail
+spec@arb_texture_cube_map_array@arb_texture_cube_map_array-sampler-cube-array-shadow,Fail
+spec@arb_transform_feedback_instanced@draw-auto instanced,Fail
+spec@arb_vertex_program@arb_vertex_program-matrix-property-bindings,Fail
+spec@ext_framebuffer_multisample@alpha-to-one-dual-src-blend 16,Fail
+spec@ext_framebuffer_multisample@alpha-to-one-dual-src-blend 2,Fail
+spec@ext_framebuffer_multisample@alpha-to-one-dual-src-blend 4,Fail
+spec@ext_framebuffer_multisample@alpha-to-one-dual-src-blend 6,Fail
+spec@ext_framebuffer_multisample@alpha-to-one-dual-src-blend 8,Fail
+spec@ext_framebuffer_multisample@draw-buffers-alpha-to-one 16,Fail
+spec@ext_framebuffer_multisample@draw-buffers-alpha-to-one 2,Fail
+spec@ext_framebuffer_multisample@draw-buffers-alpha-to-one 4,Fail
+spec@ext_framebuffer_multisample@draw-buffers-alpha-to-one 6,Fail
+spec@ext_framebuffer_multisample@draw-buffers-alpha-to-one 8,Fail
+spec@ext_framebuffer_multisample@sample-alpha-to-one 16,Fail
+spec@ext_framebuffer_multisample@sample-alpha-to-one 2,Fail
+spec@ext_framebuffer_multisample@sample-alpha-to-one 4,Fail
+spec@ext_framebuffer_multisample@sample-alpha-to-one 6,Fail
+spec@ext_framebuffer_multisample@sample-alpha-to-one 8,Fail
+spec@ext_transform_feedback@points-large,Fail
+spec@ext_transform_feedback@tessellation polygon wireframe,Fail
+spec@ext_transform_feedback@tessellation quad_strip wireframe,Fail
+spec@ext_transform_feedback@tessellation quads wireframe,Fail
+spec@glsl-1.10@execution@glsl-1.10-built-in-matrix-state,Fail
+spec@glsl-1.50@execution@geometry@primitive-types gl_triangle_strip,Fail
+spec@glsl-1.50@execution@geometry@primitive-types gl_triangle_strip_adjacency,Fail
+spec@glsl-1.50@execution@geometry@tri-strip-ordering-with-prim-restart gl_triangle_strip ffs,Fail
+spec@glsl-1.50@execution@geometry@tri-strip-ordering-with-prim-restart gl_triangle_strip other,Fail
+spec@glsl-1.50@execution@geometry@tri-strip-ordering-with-prim-restart gl_triangle_strip_adjacency ffs,Fail
+spec@glsl-1.50@execution@geometry@tri-strip-ordering-with-prim-restart gl_triangle_strip_adjacency other,Fail

@@ -1,0 +1,1058 @@
+/*
+ * Copyright © 2022 Imagination Technologies Ltd.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "pvr_device_info.h"
+#include "pvr_pds.h"
+#include "pvr_rogue_pds_defs.h"
+#include "pvr_rogue_pds_disasm.h"
+#include "pvr_rogue_pds_encode.h"
+#include "util/log.h"
+#include "util/macros.h"
+
+#define H32(X) (uint32_t)((((X) >> 32U) & 0xFFFFFFFFUL))
+#define L32(X) (uint32_t)(((X) & 0xFFFFFFFFUL))
+
+/*****************************************************************************
+ Macro definitions
+*****************************************************************************/
+
+#define PVR_PDS_DWORD_SHIFT 2
+
+#define PVR_PDS_CONSTANTS_BLOCK_BASE 0
+#define PVR_PDS_CONSTANTS_BLOCK_SIZE 128
+#define PVR_PDS_TEMPS_BLOCK_BASE 128
+#define PVR_PDS_TEMPS_BLOCK_SIZE 32
+
+#define PVR_ROGUE_PDSINST_ST_COUNT4_MAX_SIZE PVR_ROGUE_PDSINST_ST_COUNT4_MASK
+#define PVR_ROGUE_PDSINST_LD_COUNT8_MAX_SIZE PVR_ROGUE_PDSINST_LD_COUNT8_MASK
+
+/* Map PDS temp registers to the CDM values they contain Work-group IDs are only
+ * available in the coefficient sync task.
+ */
+#define PVR_PDS_CDM_WORK_GROUP_ID_X 0
+#define PVR_PDS_CDM_WORK_GROUP_ID_Y 1
+#define PVR_PDS_CDM_WORK_GROUP_ID_Z 3
+/* Local IDs are available in every task. */
+#define PVR_PDS_CDM_LOCAL_ID_X 0
+#define PVR_PDS_CDM_LOCAL_ID_YZ 1
+
+#define PVR_PDS_DOUTW_LOWER32 0x0
+#define PVR_PDS_DOUTW_UPPER32 0x1
+#define PVR_PDS_DOUTW_LOWER64 0x2
+#define PVR_PDS_DOUTW_LOWER128 0x3
+#define PVR_PDS_DOUTW_MAXMASK 0x4
+
+#define ROGUE_PDS_FIXED_PIXEL_SHADER_DATA_SIZE 8U
+#define PDS_ROGUE_TA_STATE_PDS_ADDR_ALIGNSIZE (16U)
+
+/*****************************************************************************
+ Static variables
+*****************************************************************************/
+
+static const uint32_t dword_mask_const[PVR_PDS_DOUTW_MAXMASK] = {
+   PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_BSIZE_LOWER,
+   PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_BSIZE_UPPER,
+   PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_BSIZE_ALL64,
+   PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_BSIZE_ALL64
+};
+
+/* If has_slc_mcu_cache_control is enabled use cache_control_const[0], else use
+ * cache_control_const[1].
+ */
+static const uint32_t cache_control_const[2][2] = {
+   { PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_CMODE_BYPASS,
+     PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_CMODE_CACHED },
+   { 0, 0 }
+};
+
+/*****************************************************************************
+ Function definitions
+*****************************************************************************/
+
+uint64_t pvr_pds_encode_ld_src0(uint64_t dest,
+                                uint64_t count8,
+                                uint64_t src_add,
+                                bool cached,
+                                const struct pvr_device_info *dev_info)
+{
+   uint64_t encoded = 0;
+
+   if (PVR_HAS_FEATURE(dev_info, slc_mcu_cache_controls)) {
+      encoded |= (cached ? PVR_ROGUE_PDSINST_LD_LD_SRC0_SLCMODE_CACHED
+                         : PVR_ROGUE_PDSINST_LD_LD_SRC0_SLCMODE_BYPASS);
+   }
+
+   encoded |= ((src_add & PVR_ROGUE_PDSINST_LD_SRCADD_MASK)
+               << PVR_ROGUE_PDSINST_LD_LD_SRC0_SRCADD_SHIFT);
+   encoded |= ((count8 & PVR_ROGUE_PDSINST_LD_COUNT8_MASK)
+               << PVR_ROGUE_PDSINST_LD_LD_SRC0_COUNT8_SHIFT);
+   encoded |= (cached ? PVR_ROGUE_PDSINST_LD_LD_SRC0_CMODE_CACHED
+                      : PVR_ROGUE_PDSINST_LD_LD_SRC0_CMODE_BYPASS);
+   encoded |= ((dest & PVR_ROGUE_PDSINST_REGS64TP_MASK)
+               << PVR_ROGUE_PDSINST_LD_LD_SRC0_DEST_SHIFT);
+
+   return encoded;
+}
+
+uint64_t pvr_pds_encode_st_src0(uint64_t src,
+                                uint64_t count4,
+                                uint64_t dst_add,
+                                bool write_through,
+                                const struct pvr_device_info *device_info)
+{
+   uint64_t encoded = 0;
+
+   if (device_info->features.has_slc_mcu_cache_controls) {
+      encoded |= (write_through
+                     ? PVR_ROGUE_PDSINST_ST_ST_SRC0_SLCMODE_WRITE_THROUGH
+                     : PVR_ROGUE_PDSINST_ST_ST_SRC0_SLCMODE_WRITE_BACK);
+   }
+
+   encoded |= ((dst_add & PVR_ROGUE_PDSINST_ST_SRCADD_MASK)
+               << PVR_ROGUE_PDSINST_ST_ST_SRC0_DSTADD_SHIFT);
+   encoded |= ((count4 & PVR_ROGUE_PDSINST_ST_COUNT4_MASK)
+               << PVR_ROGUE_PDSINST_ST_ST_SRC0_COUNT4_SHIFT);
+   encoded |= (write_through ? PVR_ROGUE_PDSINST_ST_ST_SRC0_CMODE_WRITE_THROUGH
+                             : PVR_ROGUE_PDSINST_ST_ST_SRC0_CMODE_WRITE_BACK);
+   encoded |= ((src & PVR_ROGUE_PDSINST_REGS32TP_MASK)
+               << PVR_ROGUE_PDSINST_ST_ST_SRC0_SRC_SHIFT);
+
+   return encoded;
+}
+
+static ALWAYS_INLINE uint32_t
+pvr_pds_encode_doutw_src1(uint32_t dest,
+                          uint32_t dword_mask,
+                          uint32_t flags,
+                          bool cached,
+                          const struct pvr_device_info *dev_info)
+{
+   assert(((dword_mask > PVR_PDS_DOUTW_LOWER64) && ((dest & 3) == 0)) ||
+          ((dword_mask == PVR_PDS_DOUTW_LOWER64) && ((dest & 1) == 0)) ||
+          (dword_mask < PVR_PDS_DOUTW_LOWER64));
+
+   uint32_t encoded =
+      (dest << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_AO_SHIFT);
+
+   encoded |= dword_mask_const[dword_mask];
+
+   encoded |= flags;
+
+   encoded |=
+      cache_control_const[PVR_HAS_FEATURE(dev_info, slc_mcu_cache_controls) ? 0
+                                                                            : 1]
+                         [cached ? 1 : 0];
+   return encoded;
+}
+
+static ALWAYS_INLINE uint32_t pvr_pds_encode_doutw64(uint32_t cc,
+                                                     uint32_t end,
+                                                     uint32_t src1,
+                                                     uint32_t src0)
+{
+   return pvr_pds_inst_encode_dout(cc,
+                                   end,
+                                   src1,
+                                   src0,
+                                   PVR_ROGUE_PDSINST_DSTDOUT_DOUTW);
+}
+
+static ALWAYS_INLINE uint32_t pvr_pds_encode_doutu(uint32_t cc,
+                                                   uint32_t end,
+                                                   uint32_t src0)
+{
+   return pvr_pds_inst_encode_dout(cc,
+                                   end,
+                                   0,
+                                   src0,
+                                   PVR_ROGUE_PDSINST_DSTDOUT_DOUTU);
+}
+
+static ALWAYS_INLINE uint32_t pvr_pds_inst_encode_doutc(uint32_t cc,
+                                                        uint32_t end)
+{
+   return pvr_pds_inst_encode_dout(cc,
+                                   end,
+                                   0,
+                                   0,
+                                   PVR_ROGUE_PDSINST_DSTDOUT_DOUTC);
+}
+
+static ALWAYS_INLINE uint32_t pvr_pds_encode_doutd(uint32_t cc,
+                                                   uint32_t end,
+                                                   uint32_t src1,
+                                                   uint32_t src0)
+{
+   return pvr_pds_inst_encode_dout(cc,
+                                   end,
+                                   src1,
+                                   src0,
+                                   PVR_ROGUE_PDSINST_DSTDOUT_DOUTD);
+}
+
+static ALWAYS_INLINE uint32_t pvr_pds_encode_douti(uint32_t cc,
+                                                   uint32_t end,
+                                                   uint32_t src0)
+{
+   return pvr_pds_inst_encode_dout(cc,
+                                   end,
+                                   0,
+                                   src0,
+                                   PVR_ROGUE_PDSINST_DSTDOUT_DOUTI);
+}
+
+static ALWAYS_INLINE uint32_t pvr_pds_encode_bra(uint32_t srcc,
+                                                 uint32_t neg,
+                                                 uint32_t setc,
+                                                 int32_t relative_address)
+{
+   /* Address should be signed but API only allows unsigned value. */
+   return pvr_pds_inst_encode_bra(srcc, neg, setc, (uint32_t)relative_address);
+}
+
+/**
+ * Gets the next constant address and moves the next constant pointer along.
+ *
+ * \param next_constant Pointer to the next constant address.
+ * \param num_constants The number of constants required.
+ * \param count The number of constants allocated.
+ * \return The address of the next constant.
+ */
+static uint32_t pvr_pds_get_constants(uint32_t *next_constant,
+                                      uint32_t num_constants,
+                                      uint32_t *count)
+{
+   uint32_t constant;
+
+   /* Work out starting constant number. For even number of constants, start on
+    * a 64-bit boundary.
+    */
+   if (num_constants & 1)
+      constant = *next_constant;
+   else
+      constant = (*next_constant + 1) & ~1;
+
+   /* Update the count with the number of constants actually allocated. */
+   *count += constant + num_constants - *next_constant;
+
+   /* Move the next constant pointer. */
+   *next_constant = constant + num_constants;
+
+   assert((constant + num_constants) <= PVR_PDS_CONSTANTS_BLOCK_SIZE);
+
+   return constant;
+}
+
+/**
+ * Gets the next temp address and moves the next temp pointer along.
+ *
+ * \param next_temp Pointer to the next temp address.
+ * \param num_temps The number of temps required.
+ * \param count The number of temps allocated.
+ * \return The address of the next temp.
+ */
+static uint32_t
+pvr_pds_get_temps(uint32_t *next_temp, uint32_t num_temps, uint32_t *count)
+{
+   uint32_t temp;
+
+   /* Work out starting temp number. For even number of temps, start on a
+    * 64-bit boundary.
+    */
+   if (num_temps & 1)
+      temp = *next_temp;
+   else
+      temp = (*next_temp + 1) & ~1;
+
+   /* Update the count with the number of temps actually allocated. */
+   *count += temp + num_temps - *next_temp;
+
+   /* Move the next temp pointer. */
+   *next_temp = temp + num_temps;
+
+   assert((temp + num_temps) <=
+          (PVR_PDS_TEMPS_BLOCK_SIZE + PVR_PDS_TEMPS_BLOCK_BASE));
+
+   return temp;
+}
+
+/**
+ * Write a 32-bit constant indexed by the long range.
+ *
+ * \param data_block Pointer to data block to write to.
+ * \param index Index within the data to write to.
+ * \param dword The 32-bit constant to write.
+ */
+static void
+pvr_pds_write_constant32(uint32_t *data_block, uint32_t index, uint32_t dword0)
+{
+   /* Check range. */
+   assert(index <= (PVR_ROGUE_PDSINST_REGS32_CONST32_UPPER -
+                    PVR_ROGUE_PDSINST_REGS32_CONST32_LOWER));
+
+   data_block[index + 0] = dword0;
+
+   PVR_PDS_PRINT_DATA("WriteConstant32", (uint64_t)dword0, index);
+}
+
+/**
+ * Write a 64-bit constant indexed by the long range.
+ *
+ * \param data_block Pointer to data block to write to.
+ * \param index Index within the data to write to.
+ * \param dword0 Lower half of the 64 bit constant.
+ * \param dword1 Upper half of the 64 bit constant.
+ */
+static void pvr_pds_write_constant64(uint32_t *data_block,
+                                     uint32_t index,
+                                     uint32_t dword0,
+                                     uint32_t dword1)
+{
+   /* Has to be on 64 bit boundary. */
+   assert((index & 1) == 0);
+
+   /* Check range. */
+   assert((index >> 1) <= (PVR_ROGUE_PDSINST_REGS64_CONST64_UPPER -
+                           PVR_ROGUE_PDSINST_REGS64_CONST64_LOWER));
+
+   data_block[index + 0] = dword0;
+   data_block[index + 1] = dword1;
+
+   PVR_PDS_PRINT_DATA("WriteConstant64",
+                      ((uint64_t)dword0 << 32) | (uint64_t)dword1,
+                      index);
+}
+
+/**
+ * Write a 64-bit constant from a single wide word indexed by the long-range
+ * number.
+ *
+ * \param data_block Pointer to data block to write to.
+ * \param index Index within the data to write to.
+ * \param word The 64-bit constant to write.
+ */
+
+static void
+pvr_pds_write_wide_constant(uint32_t *data_block, uint32_t index, uint64_t word)
+{
+   /* Has to be on 64 bit boundary. */
+   assert((index & 1) == 0);
+
+   /* Check range. */
+   assert((index >> 1) <= (PVR_ROGUE_PDSINST_REGS64_CONST64_UPPER -
+                           PVR_ROGUE_PDSINST_REGS64_CONST64_LOWER));
+
+   data_block[index + 0] = L32(word);
+   data_block[index + 1] = H32(word);
+
+   PVR_PDS_PRINT_DATA("WriteWideConstant", word, index);
+}
+
+static void pvr_pds_write_dma_address(uint32_t *data_block,
+                                      uint32_t index,
+                                      uint64_t address,
+                                      bool coherent,
+                                      const struct pvr_device_info *dev_info)
+{
+   /* Has to be on 64 bit boundary. */
+   assert((index & 1) == 0);
+
+   if (PVR_HAS_FEATURE(dev_info, slc_mcu_cache_controls))
+      address |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC0_SLCMODE_CACHED;
+
+   /* Check range. */
+   assert((index >> 1) <= (PVR_ROGUE_PDSINST_REGS64_CONST64_UPPER -
+                           PVR_ROGUE_PDSINST_REGS64_CONST64_LOWER));
+
+   data_block[index + 0] = L32(address);
+   data_block[index + 1] = H32(address);
+
+   PVR_PDS_PRINT_DATA("WriteDMAAddress", address, index);
+}
+
+/**
+ * External API to append a 64-bit constant to an existing data segment
+ * allocation.
+ *
+ * \param constants Pointer to start of data segment.
+ * \param constant_value Value to write to constant.
+ * \param data_size The number of constants allocated.
+ * \returns The address of the next constant.
+ */
+uint32_t pvr_pds_append_constant64(uint32_t *constants,
+                                   uint64_t constant_value,
+                                   uint32_t *data_size)
+{
+   /* Calculate next constant from current data size. */
+   uint32_t next_constant = *data_size;
+   uint32_t constant = pvr_pds_get_constants(&next_constant, 2, data_size);
+
+   /* Set the value. */
+   pvr_pds_write_wide_constant(constants, constant, constant_value);
+
+   return constant;
+}
+
+/**
+ * Encode a DMA burst.
+ *
+ * \param dma_control DMA control words.
+ * \param dma_address DMA address.
+ * \param dest_offset Destination offset in the attribute.
+ * \param dma_size The size of the DMA in words.
+ * \param src_address Source address for the burst.
+ * \param last Last DMA in program.
+ * \param dev_info PVR device info structure.
+ * \returns The number of DMA transfers required.
+ */
+uint32_t pvr_pds_encode_dma_burst(uint32_t *dma_control,
+                                  uint64_t *dma_address,
+                                  uint32_t dest_offset,
+                                  uint32_t dma_size,
+                                  uint64_t src_address,
+                                  bool last,
+                                  const struct pvr_device_info *dev_info)
+{
+   dma_control[0] = dma_size
+                    << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_BSIZE_SHIFT;
+   dma_control[0] |= dest_offset
+                     << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_AO_SHIFT;
+
+   dma_control[0] |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_CMODE_CACHED |
+                     PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_DEST_COMMON_STORE;
+
+   if (last)
+      dma_control[0] |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC1_LAST_EN;
+
+   dma_address[0] = src_address;
+   if (PVR_HAS_FEATURE(dev_info, slc_mcu_cache_controls))
+      dma_address[0] |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTD_SRC0_SLCMODE_CACHED;
+
+   /* Force to 1 DMA. */
+   return 1;
+}
+
+/* FIXME: use the csbgen interface and pvr_csb_pack.
+ * FIXME: use bool for phase_rate_change.
+ */
+/**
+ * Sets up the USC control words for a DOUTU.
+ *
+ * \param usc_task_control USC task control structure to be setup.
+ * \param execution_address USC execution virtual address.
+ * \param usc_temps Number of USC temps.
+ * \param sample_rate Sample rate for the DOUTU.
+ * \param phase_rate_change Phase rate change for the DOUTU.
+ */
+void pvr_pds_setup_doutu(struct pvr_pds_usc_task_control *usc_task_control,
+                         uint64_t execution_address,
+                         uint32_t usc_temps,
+                         uint32_t sample_rate,
+                         bool phase_rate_change)
+{
+   usc_task_control->src0 = UINT64_C(0);
+
+   /* Set the execution address. */
+   pvr_set_usc_execution_address64(&(usc_task_control->src0),
+                                   execution_address);
+
+   if (usc_temps > 0) {
+      /* Temps are allocated in blocks of 4 dwords. */
+      usc_temps =
+         DIV_ROUND_UP(usc_temps,
+                      PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_TEMPS_ALIGNSIZE);
+
+      /* Check for losing temps due to too many requested. */
+      assert((usc_temps & PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_TEMPS_MASK) ==
+             usc_temps);
+
+      usc_task_control->src0 |=
+         ((uint64_t)(usc_temps &
+                     PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_TEMPS_MASK))
+         << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_TEMPS_SHIFT;
+   }
+
+   if (sample_rate > 0) {
+      usc_task_control->src0 |=
+         ((uint64_t)sample_rate)
+         << PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_SAMPLE_RATE_SHIFT;
+   }
+
+   if (phase_rate_change) {
+      usc_task_control->src0 |=
+         PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTU_SRC0_DUAL_PHASE_EN;
+   }
+}
+
+/**
+ * Checks if any of the vertex streams contains instance data.
+ *
+ * \param streams Streams contained in the vertex shader.
+ * \param num_streams Number of vertex streams.
+ * \returns true if one or more of the given vertex streams contains
+ *          instance data, otherwise false.
+ */
+static bool pvr_pds_vertex_streams_contains_instance_data(
+   const struct pvr_pds_vertex_stream *streams,
+   uint32_t num_streams)
+{
+   for (uint32_t i = 0; i < num_streams; i++) {
+      const struct pvr_pds_vertex_stream *vertex_stream = &streams[i];
+      if (vertex_stream->instance_data)
+         return true;
+   }
+
+   return false;
+}
+
+static uint32_t pvr_pds_get_bank_based_constants(uint32_t num_backs,
+                                                 uint32_t *next_constant,
+                                                 uint32_t num_constants,
+                                                 uint32_t *count)
+{
+   /* Allocate constant for PDS vertex shader where constant is divided into
+    * banks.
+    */
+   uint32_t constant;
+
+   assert(num_constants == 1 || num_constants == 2);
+
+   if (*next_constant >= (num_backs << 3))
+      return pvr_pds_get_constants(next_constant, num_constants, count);
+
+   if ((*next_constant % 8) == 0) {
+      constant = *next_constant;
+
+      if (num_constants == 1)
+         *next_constant += 1;
+      else
+         *next_constant += 8;
+   } else if (num_constants == 1) {
+      constant = *next_constant;
+      *next_constant += 7;
+   } else {
+      *next_constant += 7;
+      constant = *next_constant;
+
+      if (*next_constant >= (num_backs << 3)) {
+         *next_constant += 2;
+         *count += 2;
+      } else {
+         *next_constant += 8;
+      }
+   }
+   return constant;
+}
+
+/**
+ * Generates generic DOUTC PDS program.
+ *
+ * \param program Pointer to the PDS kick USC.
+ * \param buffer Pointer to the buffer for the program.
+ * \param gen_mode Either code and data can be generated, or sizes only updated.
+ * \returns Pointer to just beyond the buffer for the code or program segment.
+ */
+uint32_t *pvr_pds_generate_doutc(struct pvr_pds_fence_program *restrict program,
+                                 uint32_t *restrict buffer,
+                                 enum pvr_pds_generate_mode gen_mode)
+{
+   uint32_t constant = 0;
+
+   /* Automatically get a data size of 1x 128bit chunks. */
+   uint32_t data_size = 0, code_size = 0;
+
+   /* Setup the data part. */
+   uint32_t *constants = buffer; /* Constants placed at front of buffer. */
+   uint32_t *instruction = buffer;
+   uint32_t next_constant = PVR_PDS_CONSTANTS_BLOCK_BASE; /* Constants count in
+                                                           * dwords.
+                                                           */
+
+   /* Update the program sizes. */
+   program->data_size = data_size;
+   program->code_size = code_size;
+   program->data_segment = constants;
+
+   if (gen_mode == PDS_GENERATE_SIZES)
+      return NULL;
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+      /* Copy the USC task control words to constants. */
+
+      constant = pvr_pds_get_constants(&next_constant, 2, &data_size);
+      pvr_pds_write_wide_constant(constants, constant + 0, 0); /* 64-bit
+                                                                * Src0
+                                                                */
+
+      uint32_t control_word_constant =
+         pvr_pds_get_constants(&next_constant, 2, &data_size);
+      pvr_pds_write_constant64(constants, control_word_constant, 0, 0); /* 32-bit
+                                                                         * Src1
+                                                                         */
+
+      program->data_size = data_size;
+      buffer += data_size;
+
+      return buffer;
+   } else if (gen_mode == PDS_GENERATE_CODE_SEGMENT && instruction) {
+      *instruction++ = pvr_pds_inst_encode_doutc(
+         /* cc */ 0,
+         /* END */ 0);
+
+      code_size++;
+
+      /* End the program. */
+      *instruction++ = pvr_pds_inst_encode_halt(0);
+      code_size++;
+
+      program->code_size = code_size;
+   }
+
+   return instruction;
+}
+
+/**
+ * Generates generic kick DOUTU PDS program in a single data+code block.
+ *
+ * \param control Pointer to the PDS kick USC.
+ * \param buffer Pointer to the buffer for the program.
+ * \param gen_mode Either code and data can be generated or sizes only updated.
+ * \param dev_info PVR device information structure.
+ * \returns Pointer to just beyond the buffer for the code or program segment.
+ */
+uint32_t *pvr_pds_generate_doutw(struct pvr_pds_doutw_control *restrict control,
+                                 uint32_t *restrict buffer,
+                                 enum pvr_pds_generate_mode gen_mode,
+                                 const struct pvr_device_info *dev_info)
+{
+   uint32_t next_constant = PVR_PDS_CONSTANTS_BLOCK_BASE;
+   uint32_t doutw;
+   uint32_t data_size = 0, code_size = 0;
+   uint32_t constant[PVR_PDS_MAX_NUM_DOUTW_CONSTANTS];
+   uint32_t control_word_constant[PVR_PDS_MAX_NUM_DOUTW_CONSTANTS];
+
+   /* Assert if buffer is exceeded. */
+   assert(control->num_const64 <= PVR_PDS_MAX_NUM_DOUTW_CONSTANTS);
+
+   uint32_t *constants = buffer;
+   uint32_t *instruction = buffer;
+
+   /* Put the constants and control words interleaved in the data region. */
+   for (uint32_t const_pair = 0; const_pair < control->num_const64;
+        const_pair++) {
+      constant[const_pair] =
+         pvr_pds_get_constants(&next_constant, 2, &data_size);
+      control_word_constant[const_pair] =
+         pvr_pds_get_constants(&next_constant, 2, &data_size);
+   }
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+      /* Data segment points to start of constants. */
+      control->data_segment = constants;
+
+      for (uint32_t const_pair = 0; const_pair < control->num_const64;
+           const_pair++) {
+         pvr_pds_write_constant64(constants,
+                                  constant[const_pair],
+                                  H32(control->doutw_data[const_pair]),
+                                  L32(control->doutw_data[const_pair]));
+
+         /* Start loading at offset 0. */
+         if (control->dest_store == PDS_COMMON_STORE) {
+            doutw = pvr_pds_encode_doutw_src1(
+               (2 * const_pair),
+               PVR_PDS_DOUTW_LOWER64,
+               PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_COMMON_STORE,
+               false,
+               dev_info);
+         } else {
+            doutw = pvr_pds_encode_doutw_src1(
+               (2 * const_pair),
+               PVR_PDS_DOUTW_LOWER64,
+               PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_DEST_UNIFIED_STORE,
+               false,
+               dev_info);
+         }
+
+         if (const_pair + 1 == control->num_const64) {
+            /* Set the last flag for the MCU (assume there are no following
+             * DOUTD's).
+             */
+            doutw |= PVR_ROGUE_PDSINST_DOUT_FIELDS_DOUTW_SRC1_LAST_EN;
+         }
+         pvr_pds_write_constant64(constants,
+                                  control_word_constant[const_pair],
+                                  doutw,
+                                  0);
+      }
+
+      control->data_size = data_size;
+   } else if (gen_mode == PDS_GENERATE_CODE_SEGMENT && instruction) {
+      /* Code section. */
+
+      for (uint32_t const_pair = 0; const_pair < control->num_const64;
+           const_pair++) {
+         /* DOUTW the PDS data to the USC constants. */
+         *instruction++ = pvr_pds_encode_doutw64(
+            /* cc */ 0,
+            /* END */ control->last_instruction &&
+               (const_pair + 1 == control->num_const64),
+            /* SRC1 */ control_word_constant[const_pair], /* DOUTW 32-bit
+                                                           * Src1.
+                                                           */
+            /* SRC0 */ constant[const_pair] >> 1); /* DOUTW 64-bit Src0. */
+
+         code_size++;
+      }
+
+      if (control->last_instruction) {
+         /* End the program. */
+         *instruction++ = pvr_pds_inst_encode_halt(0);
+         code_size++;
+      }
+
+      control->code_size = code_size;
+   }
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT)
+      return (constants + next_constant);
+   else
+      return instruction;
+}
+
+/**
+ * Generates generic kick DOUTU PDS program in a single data+code block.
+ *
+ * \param program Pointer to the PDS kick USC.
+ * \param buffer Pointer to the buffer for the program.
+ * \param start_next_constant Next constant in data segment. Non-zero if another
+ *                            instruction precedes the DOUTU.
+ * \param cc_enabled If true then the DOUTU is predicated (cc set).
+ * \param gen_mode Either code and data can be generated or sizes only updated.
+ * \returns Pointer to just beyond the buffer for the code or program segment.
+ */
+uint32_t *pvr_pds_kick_usc(struct pvr_pds_kickusc_program *restrict program,
+                           uint32_t *restrict buffer,
+                           uint32_t start_next_constant,
+                           bool cc_enabled,
+                           enum pvr_pds_generate_mode gen_mode)
+{
+   uint32_t constant = 0;
+
+   /* Automatically get a data size of 2 128bit chunks. */
+   uint32_t data_size = ROGUE_PDS_FIXED_PIXEL_SHADER_DATA_SIZE;
+   uint32_t code_size = 1; /* Single doutu */
+   uint32_t dummy_count = 0;
+
+   /* Setup the data part. */
+   uint32_t *constants = buffer; /* Constants placed at front of buffer. */
+   uint32_t next_constant = PVR_PDS_CONSTANTS_BLOCK_BASE; /* Constants count in
+                                                           * dwords.
+                                                           */
+
+   /* Update the program sizes. */
+   program->data_size = data_size;
+   program->code_size = code_size;
+   program->data_segment = constants;
+
+   if (gen_mode == PDS_GENERATE_SIZES)
+      return NULL;
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT ||
+       gen_mode == PDS_GENERATE_CODEDATA_SEGMENTS) {
+      /* Copy the USC task control words to constants. */
+
+      constant = pvr_pds_get_constants(&next_constant, 2, &dummy_count);
+      program->doutu_offset = constant;
+
+      pvr_pds_write_wide_constant(constants,
+                                  constant + 0,
+                                  program->usc_task_control.src0); /* 64-bit
+                                                                    * Src0.
+                                                                    */
+      buffer += data_size;
+
+      if (gen_mode == PDS_GENERATE_DATA_SEGMENT)
+         return buffer;
+   }
+
+   if (gen_mode == PDS_GENERATE_CODE_SEGMENT ||
+       gen_mode == PDS_GENERATE_CODEDATA_SEGMENTS) {
+      /* Generate the PDS pixel shader code. */
+
+      /* Setup the instruction pointer. */
+      uint32_t *instruction = buffer;
+
+      /* Issue the task to the USC.
+       *
+       * dout ds1[constant_use], ds0[constant_use], ds1[constant_use], emit ;
+       * halt halt
+       */
+
+      *instruction++ = pvr_pds_encode_doutu(
+         /* cc */ cc_enabled,
+         /* END */ 1,
+         /* SRC0 */ (constant + start_next_constant) >> 1); /* DOUTU
+                                                             * 64-bit Src0
+                                                             */
+
+      /* Return pointer to just after last instruction. */
+      return instruction;
+   }
+
+   /* Execution should never reach here; keep compiler happy. */
+   return NULL;
+}
+
+uint32_t *pvr_pds_generate_compute_barrier_conditional(
+   uint32_t *buffer,
+   enum pvr_pds_generate_mode gen_mode)
+{
+   /* Compute barriers supported. Need to test for coeff sync task. */
+
+   if (gen_mode == PDS_GENERATE_DATA_SEGMENT)
+      return buffer; /* No data segment. */
+
+   if (gen_mode == PDS_GENERATE_CODE_SEGMENT) {
+      /* Test whether this is the coefficient update task or not. */
+      *buffer++ = pvr_pds_encode_bra(PVR_ROGUE_PDSINST_PREDICATE_IF0, /* SRCC
+                                                                       */
+                                     PVR_ROGUE_PDSINST_BRA_NEG_DISABLE, /* NEG
+                                                                         */
+                                     PVR_ROGUE_PDSINST_PREDICATE_IF1, /* SETC
+                                                                       */
+                                     1 /* ADDR */);
+
+      /* Encode a HALT. */
+      *buffer++ = pvr_pds_inst_encode_halt(1);
+
+      /* Reset the default predicate to IF0. */
+      *buffer++ = pvr_pds_encode_bra(PVR_ROGUE_PDSINST_PREDICATE_IF0, /* SRCC
+                                                                       */
+                                     PVR_ROGUE_PDSINST_BRA_NEG_DISABLE, /* NEG
+                                                                         */
+                                     PVR_ROGUE_PDSINST_PREDICATE_IF0, /* SETC
+                                                                       */
+                                     1 /* ADDR */);
+   }
+
+   return buffer;
+}
+
+/**
+ * Generate a single ld/st instruction. This can correspond to one or more
+ * real ld/st instructions based on the value of count.
+ *
+ * \param ld true to generate load, false to generate store.
+ * \param control Cache mode control.
+ * \param temp_index Dest temp for load/source temp for store, in 32bits
+ *                   register index.
+ * \param address Source for load/dest for store in bytes.
+ * \param count Number of dwords for load/store.
+ * \param next_constant
+ * \param total_data_size
+ * \param total_code_size
+ * \param buffer Pointer to the buffer for the program.
+ * \param data_fence Issue data fence.
+ * \param gen_mode Either code and data can be generated or sizes only updated.
+ * \param dev_info PVR device information structure.
+ * \returns Pointer to just beyond the buffer for the program.
+ */
+uint32_t *pvr_pds_generate_single_ldst_instruction(
+   bool ld,
+   const struct pvr_pds_ldst_control *control,
+   uint32_t temp_index,
+   uint64_t address,
+   uint32_t count,
+   uint32_t *next_constant,
+   uint32_t *total_data_size,
+   uint32_t *total_code_size,
+   uint32_t *restrict buffer,
+   bool data_fence,
+   enum pvr_pds_generate_mode gen_mode,
+   const struct pvr_device_info *dev_info)
+{
+   /* A single ld/ST here does NOT actually correspond to a single ld/ST
+    * instruction, but may needs multiple ld/ST instructions because each ld/ST
+    * instruction can only ld/ST a restricted max number of dwords which may
+    * less than count passed here.
+    */
+
+   uint32_t num_inst;
+   uint32_t constant;
+
+   if (ld) {
+      /* ld must operate on 64bits unit, and it needs to load from and to 128
+       * bits aligned. Apart from the last ld, all the other need to ld 2x(x =
+       * 1, 2, ...) times 64bits unit.
+       */
+      uint32_t per_inst_count = 0;
+      uint32_t last_inst_count;
+
+      assert((gen_mode == PDS_GENERATE_SIZES) ||
+             (((count % 2) == 0) && ((address % 16) == 0) &&
+              (temp_index % 2) == 0));
+
+      count >>= 1;
+      temp_index >>= 1;
+
+      /* Found out how many ld instructions are needed and ld size for the all
+       * possible ld instructions.
+       */
+      if (count <= PVR_ROGUE_PDSINST_LD_COUNT8_MAX_SIZE) {
+         num_inst = 1;
+         last_inst_count = count;
+      } else {
+         per_inst_count = PVR_ROGUE_PDSINST_LD_COUNT8_MAX_SIZE;
+         if ((per_inst_count % 2) != 0)
+            per_inst_count -= 1;
+
+         num_inst = count / per_inst_count;
+         last_inst_count = count - per_inst_count * num_inst;
+         num_inst += 1;
+      }
+
+      /* Generate all the instructions. */
+      for (uint32_t i = 0; i < num_inst; i++) {
+         if ((i == (num_inst - 1)) && (last_inst_count == 0))
+            break;
+
+         /* A single load instruction. */
+         constant = pvr_pds_get_constants(next_constant, 2, total_data_size);
+
+         if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+            uint64_t ld_src0 = 0;
+
+            ld_src0 |= (((address >> 2) & PVR_ROGUE_PDSINST_LD_SRCADD_MASK)
+                        << PVR_ROGUE_PDSINST_LD_LD_SRC0_SRCADD_SHIFT);
+            ld_src0 |= (((uint64_t)((i == num_inst - 1) ? last_inst_count
+                                                        : per_inst_count) &
+                         PVR_ROGUE_PDSINST_LD_COUNT8_MASK)
+                        << PVR_ROGUE_PDSINST_LD_LD_SRC0_COUNT8_SHIFT);
+            ld_src0 |= (((uint64_t)temp_index & PVR_ROGUE_PDSINST_REGS64TP_MASK)
+                        << PVR_ROGUE_PDSINST_LD_LD_SRC0_DEST_SHIFT);
+
+            if (!control) {
+               ld_src0 |= PVR_ROGUE_PDSINST_LD_LD_SRC0_CMODE_CACHED;
+
+               if (PVR_HAS_FEATURE(dev_info, slc_mcu_cache_controls))
+                  ld_src0 |= PVR_ROGUE_PDSINST_LD_LD_SRC0_SLCMODE_CACHED;
+
+            } else {
+               ld_src0 |= control->cache_control_const;
+            }
+
+            /* Write it to the constant. */
+            pvr_pds_write_constant64(buffer,
+                                     constant,
+                                     (uint32_t)(ld_src0),
+                                     (uint32_t)(ld_src0 >> 32));
+
+            /* Adjust value for next ld instruction. */
+            temp_index += per_inst_count;
+            address += (((uint64_t)(per_inst_count)) << 3);
+         }
+
+         if (gen_mode == PDS_GENERATE_CODE_SEGMENT) {
+            *buffer++ = pvr_pds_inst_encode_ld(0, constant >> 1);
+
+            if (data_fence)
+               *buffer++ = pvr_pds_inst_encode_wdf(0);
+         }
+      }
+   } else {
+      /* ST needs source memory address to be 32bits aligned. */
+      assert((gen_mode == PDS_GENERATE_SIZES) || ((address % 4) == 0));
+
+      /* Found out how many ST instructions are needed, each ST can only store
+       * PVR_ROGUE_PDSINST_ST_COUNT4_MASK number of 32bits.
+       */
+      num_inst = count / PVR_ROGUE_PDSINST_ST_COUNT4_MAX_SIZE;
+      num_inst += ((count % PVR_ROGUE_PDSINST_ST_COUNT4_MAX_SIZE) == 0 ? 0 : 1);
+
+      /* Generate all the instructions. */
+      for (uint32_t i = 0; i < num_inst; i++) {
+         /* A single store instruction. */
+         constant = pvr_pds_get_constants(next_constant, 2, total_data_size);
+
+         if (gen_mode == PDS_GENERATE_DATA_SEGMENT) {
+            uint32_t per_inst_count =
+               (count <= PVR_ROGUE_PDSINST_ST_COUNT4_MAX_SIZE
+                   ? count
+                   : PVR_ROGUE_PDSINST_ST_COUNT4_MAX_SIZE);
+            uint64_t st_src0 = 0;
+
+            st_src0 |= (((address >> 2) & PVR_ROGUE_PDSINST_ST_SRCADD_MASK)
+                        << PVR_ROGUE_PDSINST_ST_ST_SRC0_DSTADD_SHIFT);
+            st_src0 |=
+               (((uint64_t)per_inst_count & PVR_ROGUE_PDSINST_ST_COUNT4_MASK)
+                << PVR_ROGUE_PDSINST_ST_ST_SRC0_COUNT4_SHIFT);
+            st_src0 |= (((uint64_t)temp_index & PVR_ROGUE_PDSINST_REGS32TP_MASK)
+                        << PVR_ROGUE_PDSINST_ST_ST_SRC0_SRC_SHIFT);
+
+            if (!control) {
+               st_src0 |= PVR_ROGUE_PDSINST_ST_ST_SRC0_CMODE_WRITE_THROUGH;
+
+               if (PVR_HAS_FEATURE(dev_info, slc_mcu_cache_controls)) {
+                  st_src0 |= PVR_ROGUE_PDSINST_ST_ST_SRC0_SLCMODE_WRITE_THROUGH;
+               }
+
+            } else {
+               st_src0 |= control->cache_control_const;
+            }
+
+            /* Write it to the constant. */
+            pvr_pds_write_constant64(buffer,
+                                     constant,
+                                     (uint32_t)(st_src0),
+                                     (uint32_t)(st_src0 >> 32));
+
+            /* Adjust value for next ST instruction. */
+            temp_index += per_inst_count;
+            count -= per_inst_count;
+            address += (((uint64_t)(per_inst_count)) << 2);
+         }
+
+         if (gen_mode == PDS_GENERATE_CODE_SEGMENT) {
+            *buffer++ = pvr_pds_inst_encode_st(0, constant >> 1);
+
+            if (data_fence)
+               *buffer++ = pvr_pds_inst_encode_wdf(0);
+         }
+      }
+   }
+
+   (*total_code_size) += num_inst;
+   if (data_fence)
+      (*total_code_size) += num_inst;
+
+   if (gen_mode != PDS_GENERATE_SIZES)
+      return buffer;
+   return NULL;
+}
