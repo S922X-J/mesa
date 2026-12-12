@@ -1,0 +1,204 @@
+name: Build Mesa Panfrost + panvk Bifrost v7 (arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      buildtype:
+        description: "Meson buildtype"
+        type: choice
+        default: release
+        options:
+          - release
+          - debugoptimized
+  push:
+    tags:
+      - "v*"
+    branches:
+      - panvk-bifrost-v7
+  pull_request:
+    branches:
+      - panvk-bifrost-v7
+
+concurrency:
+  group: mesa-panvk-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Mesa panfrost + panvk (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      MESA_BUILDTYPE: ${{ inputs.buildtype || 'release' }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: "2G"
+
+    steps:
+      - name: Checkout S922X-J/mesa
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Ubuntu Noble arm64 build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            build-essential \
+            ccache \
+            flex \
+            glslang-tools \
+            libclang-18-dev \
+            libclang-cpp18-dev \
+            libclc-18-dev \
+            libdisplay-info-dev \
+            libdrm-dev \
+            libelf-dev \
+            libexpat1-dev \
+            libllvmspirvlib-18-dev \
+            libspirv-tools-dev \
+            libvulkan-dev \
+            libwayland-bin \
+            libwayland-dev \
+            libwayland-egl-backend-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-dri3-dev \
+            libxcb-glx0-dev \
+            libxcb-present-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-sync-dev \
+            libxcb-xfixes0-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxrandr-dev \
+            libxshmfence-dev \
+            libxxf86vm-dev \
+            libzstd-dev \
+            llvm-18-dev \
+            llvm-dev \
+            ninja-build \
+            pkg-config \
+            python3-mako \
+            python3-packaging \
+            python3-pip \
+            python3-yaml \
+            spirv-tools \
+            wayland-protocols \
+            zlib1g-dev
+          # Mesa 27.0-devel requires meson >= 1.7.0 (Noble apt ships 1.3.x).
+          sudo pip3 install --break-system-packages 'meson>=1.7.0'
+          meson --version
+
+      - name: Restore ccache and Meson subproject downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ccache
+            subprojects/packagecache
+          key: mesa-panvk-arm64-${{ hashFiles('meson.build', 'subprojects/*.wrap') }}
+          restore-keys: |
+            mesa-panvk-arm64-
+
+      - name: Configure Mesa (panfrost + panvk Bifrost v7)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CC="ccache gcc"
+          export CXX="ccache g++"
+          meson setup build \
+            --prefix=/usr/local \
+            --buildtype="${MESA_BUILDTYPE}" \
+            -Dplatforms=wayland,x11 \
+            -Dgallium-drivers=panfrost \
+            -Dvulkan-drivers=panfrost \
+            -Dglx=dri \
+            -Degl=enabled \
+            -Dgles2=enabled \
+            -Dvideo-codecs= \
+            -Dllvm=enabled \
+            -Dgallium-rusticl=false \
+            -Dpanfrost-rust=false \
+            -Dbuild-tests=true
+
+      - name: Compile Mesa panfrost and panvk
+        shell: bash
+        run: |
+          set -euo pipefail
+          ninja -C build
+          ccache -s
+
+      - name: Run Panfrost/Bifrost/panvk unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          meson test -C build --suite panfrost --print-errorlogs
+
+      - name: Stage install tree and create release tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf stage dist
+          mkdir -p stage dist
+          DESTDIR="${PWD}/stage" ninja -C build install
+          tar -C stage -cJf dist/mesa-panvk-bifrost-v7-arm64.tar.xz .
+          (cd dist && sha256sum mesa-panvk-bifrost-v7-arm64.tar.xz > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload Mesa panvk arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-panvk-bifrost-v7-arm64
+          path: |
+            dist/mesa-panvk-bifrost-v7-arm64.tar.xz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mesa-panvk-bifrost-v7-arm64.tar.xz
+            dist/SHA256SUMS
+          body: |
+            ## Mesa Panfrost + panvk Bifrost v7 (Mali-G52 / arm64)
+
+            Native Ubuntu 24.04 (arm64) build of `S922X-J/mesa` (`panvk-bifrost-v7`)
+            with `panfrost` UAPI `1.7` (`PANFROST_BO_CONTIG` contiguous scanout BOs,
+            native 64-bit `DRIVER_SYNCOBJ_TIMELINE`, AFBC-before-LINEAR WSI priority,
+            `VK_KHR_global_priority`, and default Bifrost `v7` enablement).
+
+            ### Install on Armbian Noble (Ugoos AM6B+)
+            ```sh
+            sudo tar -C / -xJf mesa-panvk-bifrost-v7-arm64.tar.xz
+            sudo ldconfig
+            VK_ICD_FILENAMES=/usr/local/share/vulkan/icd.d/panfrost_icd.aarch64.json vulkaninfo --summary
+            ```
+
+      - name: Publish rolling nightly prerelease
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TITLE="Nightly (Mesa panvk Bifrost v7 arm64)"
+          NOTES=$(cat <<EOF
+          Rolling nightly Mesa Panfrost + panvk Bifrost v7 (Mali-G52 / arm64) build.
+
+          - **Branch:** \`panvk-bifrost-v7\`
+          - **Buildtype:** \`${MESA_BUILDTYPE}\`
+          - **Commit:** \`${GITHUB_SHA}\`
+          EOF
+          )
+          gh release create nightly --prerelease --target "${GITHUB_SHA}" --title "${TITLE}" --notes "${NOTES}" dist/mesa-panvk-bifrost-v7-arm64.tar.xz dist/SHA256SUMS \
+            || (gh release edit nightly --prerelease --target "${GITHUB_SHA}" --title "${TITLE}" --notes "${NOTES}" && gh release upload nightly --clobber dist/mesa-panvk-bifrost-v7-arm64.tar.xz dist/SHA256SUMS)
