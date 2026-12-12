@@ -107,6 +107,14 @@ panvk_AllocateMemory(VkDevice _device,
          goto err_destroy_mem;
       }
    } else {
+      const VkMemoryDedicatedAllocateInfo *dedicated_info =
+         vk_find_struct_const(pAllocateInfo->pNext,
+                              MEMORY_DEDICATED_ALLOCATE_INFO);
+
+      const struct wsi_memory_allocate_info *wsi_info =
+         vk_find_struct_const(pAllocateInfo->pNext,
+                              WSI_MEMORY_ALLOCATE_INFO_MESA);
+
       uint32_t bo_flags = 0;
 
       /* We don't do cached on exported buffers to keep the pre-WB_MMAP
@@ -116,22 +124,33 @@ panvk_AllocateMemory(VkDevice _device,
           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
+      /* Request physically contiguous DMA/CMA backing for WSI and exported
+       * DMA-BUF image allocations so split-SoC display controllers without an
+       * IOMMU (e.g. meson-drm) can import them directly.
+       */
+      const bool is_dmabuf_export =
+         export_info &&
+         (export_info->handleTypes &
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+      if ((wsi_info || is_dmabuf_export) &&
+          (!dedicated_info || dedicated_info->buffer == VK_NULL_HANDLE))
+         bo_flags |= PAN_KMOD_BO_FLAG_CONTIG;
+
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
-      mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
-                                  can_be_exported ? NULL : device->kmod.vm,
+
+      struct pan_kmod_vm *exclusive_vm =
+         can_be_exported ? NULL : device->kmod.vm;
+      mem->bo = pan_kmod_bo_alloc(device->kmod.dev, exclusive_vm,
                                   pAllocateInfo->allocationSize, bo_flags);
+      if (!mem->bo && (bo_flags & PAN_KMOD_BO_FLAG_CONTIG)) {
+         mem->bo = pan_kmod_bo_alloc(device->kmod.dev, exclusive_vm,
+                                     pAllocateInfo->allocationSize,
+                                     bo_flags & ~PAN_KMOD_BO_FLAG_CONTIG);
+      }
       if (!mem->bo) {
          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_destroy_mem;
       }
-
-      const VkMemoryDedicatedAllocateInfo *dedicated_info =
-         vk_find_struct_const(pAllocateInfo->pNext,
-                              MEMORY_DEDICATED_ALLOCATE_INFO);
-
-      const struct wsi_memory_allocate_info *wsi_info =
-         vk_find_struct_const(pAllocateInfo->pNext,
-                              WSI_MEMORY_ALLOCATE_INFO_MESA);
 
       if (dedicated_info && dedicated_info->image) {
          VK_FROM_HANDLE(panvk_image, image, dedicated_info->image);

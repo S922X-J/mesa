@@ -130,6 +130,11 @@ enum pan_kmod_bo_flags {
     * the KMD to force non-coherent mappings on IO coherent setup.
     */
    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
+
+   /* Request physically contiguous DMA/CMA backing memory so exported buffers
+    * can be imported directly by display controllers without an IOMMU.
+    */
+   PAN_KMOD_BO_FLAG_CONTIG = BITFIELD_BIT(8),
 };
 
 /* Allowed group priority flags. */

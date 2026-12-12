@@ -155,6 +155,10 @@ panfrost_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle,
          goto err_free_bo;
       }
 
+      if (pan_kmod_driver_version_at_least(&dev->driver, 1, 7) &&
+          (args.create_flags & PANFROST_BO_CONTIG))
+         flags |= PAN_KMOD_BO_FLAG_CONTIG;
+
       /* FIXME: If the BO comes from a different subsystem
        * (args.extra_flags & DRM_PANTHOR_BO_IS_IMPORTED), we should normally
        * add extra DMA_BUF_IOCTL_SYNC calls around CPU accesses to ensure the
@@ -333,6 +337,9 @@ panfrost_dev_query_props(struct pan_kmod_dev *dev)
          selected_coherency != DRM_PANFROST_GPU_COHERENCY_NONE;
    }
 
+   if (pan_kmod_driver_version_at_least(&dev->driver, 1, 7))
+      props->supported_bo_flags |= PAN_KMOD_BO_FLAG_CONTIG;
+
    props->pgsize_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
    props->supports_madvise = true;
 }
@@ -424,6 +431,11 @@ to_panfrost_bo_flags(struct pan_kmod_dev *dev, uint32_t flags)
    if (flags & PAN_KMOD_BO_FLAG_WB_MMAP) {
       assert(!(flags & PAN_KMOD_BO_FLAG_NO_MMAP));
       panfrost_flags |= PANFROST_BO_WB_MMAP;
+   }
+
+   if (flags & PAN_KMOD_BO_FLAG_CONTIG) {
+      assert(!(flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT));
+      panfrost_flags |= PANFROST_BO_CONTIG;
    }
 
    return panfrost_flags;
@@ -614,6 +626,10 @@ panfrost_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
 static void
 panfrost_kmod_bo_make_evictable(struct pan_kmod_bo *bo)
 {
+   /* Contiguous CMA scanout BOs are permanently pinned and reject DONTNEED. */
+   if (bo->flags & PAN_KMOD_BO_FLAG_CONTIG)
+      return;
+
    struct drm_panfrost_madvise req = {
       .handle = bo->handle,
       .madv = PANFROST_MADV_DONTNEED,
@@ -625,6 +641,9 @@ panfrost_kmod_bo_make_evictable(struct pan_kmod_bo *bo)
 static bool
 panfrost_kmod_bo_make_unevictable(struct pan_kmod_bo *bo)
 {
+   if (bo->flags & PAN_KMOD_BO_FLAG_CONTIG)
+      return true;
+
    struct drm_panfrost_madvise req = {
       .handle = bo->handle,
       .madv = PANFROST_MADV_WILLNEED,
