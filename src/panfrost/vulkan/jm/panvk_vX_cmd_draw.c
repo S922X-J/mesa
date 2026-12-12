@@ -1205,6 +1205,9 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
 
+   batch->needs_cycle_count |=
+      vs->info.has_shader_clk_instr || (fs && fs->info.has_shader_clk_instr);
+
    if (fs_user_dirty(cmdbuf)) {
       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
       if (result != VK_SUCCESS)

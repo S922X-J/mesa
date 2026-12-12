@@ -75,7 +75,9 @@ get_iusage(struct panvk_image *image, const VkImageCreateInfo *create_info)
    iusage.host_copy =
       !!(image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR);
    iusage.legacy_scanout = wsi_info && wsi_info->scanout;
-   iusage.wsi = wsi_info != NULL;
+   iusage.wsi =
+      wsi_info != NULL ||
+      create_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 
    return iusage;
 }
@@ -304,6 +306,10 @@ panvk_image_get_mod_from_list(struct panvk_image *image,
 
    for (unsigned pass = 0; pass < 2; pass++) {
       for (unsigned i = 0; i < ARRAY_SIZE(supported_mods); ++i) {
+         if (pass == 0 && mod_count > 0 &&
+             supported_mods[i] == DRM_FORMAT_MOD_LINEAR)
+            continue;
+
          if (!panvk_image_can_use_mod(image, iusage, supported_mods[i],
                                       pass == 0))
             continue;

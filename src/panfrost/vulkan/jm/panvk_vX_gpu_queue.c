@@ -9,6 +9,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+
 #include "genxml/gen_macros.h"
 
 #include "decode.h"
@@ -70,6 +72,7 @@ panvk_queue_submit_jc(struct panvk_gpu_queue *queue,
       .bo_handle_count = nr_bos,
       .jc = jc,
       .requirements = requirements,
+      .jm_ctx_handle = queue->jm_ctx_handle,
    };
 
    if (sync_ops) {
@@ -150,11 +153,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          unsigned nr_in_fences)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const uint32_t extra_reqs =
+      (batch->needs_cycle_count && dev->kmod.dev->props.gpu_can_query_timestamp)
+         ? PANFROST_JD_REQ_CYCLE_COUNT
+         : 0;
 
    panvk_queue_prepare_batch(queue, cmdbuf, batch);
 
    if (batch->vtc_jc.first_job) {
-      panvk_queue_submit_jc(queue, cmdbuf, batch->vtc_jc.first_job, 0,
+      panvk_queue_submit_jc(queue, cmdbuf, batch->vtc_jc.first_job, extra_reqs,
                             bos, nr_bos, in_fences, nr_in_fences, NULL, 0);
    }
 
@@ -164,8 +171,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       unsigned nr_frag_in = batch->vtc_jc.first_job ? 1 : nr_in_fences;
 
       panvk_queue_submit_jc(queue, cmdbuf, batch->frag_jc.first_job,
-                            PANFROST_JD_REQ_FS, bos, nr_bos, frag_in,
-                            nr_frag_in, NULL, 0);
+                            PANFROST_JD_REQ_FS | extra_reqs, bos, nr_bos,
+                            frag_in, nr_frag_in, NULL, 0);
    }
 
    if (PANVK_DEBUG(TRACE))
@@ -190,13 +197,17 @@ panvk_queue_submit_batch_sync_ops(struct panvk_gpu_queue *queue,
 
    panvk_queue_prepare_batch(queue, cmdbuf, batch);
 
+   const uint32_t extra_reqs =
+      (batch->needs_cycle_count && dev->kmod.dev->props.gpu_can_query_timestamp)
+         ? PANFROST_JD_REQ_CYCLE_COUNT
+         : 0;
    const uint64_t jcs[2] = {
       batch->vtc_jc.first_job,
       batch->frag_jc.first_job,
    };
    const uint32_t reqs[2] = {
-      0,
-      PANFROST_JD_REQ_FS,
+      extra_reqs,
+      PANFROST_JD_REQ_FS | extra_reqs,
    };
    bool first_in_batch = true;
 
@@ -671,21 +682,38 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    return VK_SUCCESS;
 }
 
+static enum drm_panfrost_jm_ctx_priority
+global_priority_to_panfrost_priority(VkQueueGlobalPriorityKHR priority)
+{
+   switch (priority) {
+   case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR:
+      return PANFROST_JM_CTX_PRIORITY_LOW;
+   case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR:
+      return PANFROST_JM_CTX_PRIORITY_MEDIUM;
+   case VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR:
+      return PANFROST_JM_CTX_PRIORITY_HIGH;
+   default:
+      UNREACHABLE("Invalid global priority");
+   }
+}
+
 VkResult
 panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
                                  const VkDeviceQueueCreateInfo *create_info,
                                  uint32_t queue_idx,
                                  struct vk_queue **out_queue)
 {
-   ASSERTED const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
       vk_find_struct_const(create_info->pNext,
                            DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
-   ASSERTED const VkQueueGlobalPriorityKHR priority =
+   const VkQueueGlobalPriorityKHR priority =
       priority_info ? priority_info->globalPriority
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+   const bool has_jm_ctx =
+      pan_kmod_driver_version_at_least(&device->kmod.dev->driver, 1, 5);
 
-   /* XXX: Panfrost kernel module doesn't support priorities so far */
-   assert(priority == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR);
+   if (!has_jm_ctx)
+      assert(priority == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR);
 
    struct panvk_gpu_queue *queue = vk_zalloc(&device->vk.alloc, sizeof(*queue), 8,
                                          VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
@@ -704,9 +732,30 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
       goto err_finish_queue;
    }
 
+   if (has_jm_ctx) {
+      struct drm_panfrost_jm_ctx_create jm_ctx_create = {
+         .priority = global_priority_to_panfrost_priority(priority),
+      };
+
+      ret = pan_kmod_ioctl(device->drm_fd, DRM_IOCTL_PANFROST_JM_CTX_CREATE,
+                           &jm_ctx_create);
+      if (ret) {
+         if (errno == EPERM || errno == EACCES)
+            result = panvk_error(device, VK_ERROR_NOT_PERMITTED_KHR);
+         else
+            result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto err_destroy_sync;
+      }
+
+      queue->jm_ctx_handle = jm_ctx_create.handle;
+   }
+
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
    *out_queue = &queue->vk;
    return VK_SUCCESS;
+
+err_destroy_sync:
+   pan_kmod_sync_destroy(device->kmod.dev, queue->sync);
 
 err_finish_queue:
    vk_queue_finish(&queue->vk);
@@ -720,6 +769,14 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
 {
    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
+
+   if (queue->jm_ctx_handle) {
+      struct drm_panfrost_jm_ctx_destroy jm_ctx_destroy = {
+         .handle = queue->jm_ctx_handle,
+      };
+      pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_JM_CTX_DESTROY,
+                     &jm_ctx_destroy);
+   }
 
    vk_queue_finish(&queue->vk);
    pan_kmod_sync_destroy(dev->kmod.dev, queue->sync);

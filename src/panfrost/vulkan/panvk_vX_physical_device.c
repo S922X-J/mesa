@@ -48,7 +48,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
       .KHR_calibrated_timestamps =
-         device->kmod.dev->props.gpu_can_query_timestamp,
+         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
       .KHR_compute_shader_derivatives = PAN_ARCH >= 9,
       .KHR_cooperative_matrix = PAN_ARCH >= 11,
       .KHR_copy_commands2 = true,
@@ -146,7 +146,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps =
-         device->kmod.dev->props.gpu_can_query_timestamp,
+         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
       .EXT_conditional_rendering = PAN_ARCH >= 10,
       .EXT_color_write_enable = true,
       .EXT_conservative_rasterization = PAN_ARCH >= 11,
@@ -198,8 +198,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
 #ifdef PANVK_USE_WSI_PLATFORM
-	  .EXT_present_timing =
-         device->kmod.dev->props.gpu_can_query_timestamp,
+      .EXT_present_timing =
+         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
 #endif
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
@@ -788,9 +788,9 @@ panvk_per_arch(get_physical_device_features)(
 
 #ifdef PANVK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */
-      .presentTiming = true,
-      .presentAtRelativeTime = true,
-      .presentAtAbsoluteTime = true,
+      .presentTiming = PAN_ARCH >= 10,
+      .presentAtRelativeTime = PAN_ARCH >= 10,
+      .presentAtAbsoluteTime = PAN_ARCH >= 10,
 #endif
 
       /* VK_EXT_rasterization_order_attachment_access */
