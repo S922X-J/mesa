@@ -75,9 +75,7 @@ get_iusage(struct panvk_image *image, const VkImageCreateInfo *create_info)
    iusage.host_copy =
       !!(image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR);
    iusage.legacy_scanout = wsi_info && wsi_info->scanout;
-   iusage.wsi =
-      wsi_info != NULL ||
-      create_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   iusage.wsi = wsi_info != NULL;
 
    return iusage;
 }

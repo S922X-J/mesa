@@ -31,6 +31,12 @@
 
 #include "genxml/gen_macros.h"
 
+struct panvk_batch_job {
+   struct pan_ptr ptr;
+   uint16_t size;
+   uint8_t type;
+};
+
 struct panvk_batch {
    struct list_head node;
    struct util_dynarray jobs;
@@ -59,9 +65,23 @@ struct panvk_batch {
    } tiler;
    struct pan_tls_info tlsinfo;
    unsigned wls_total_size;
+   uint64_t last_submit_seq;
    bool needs_cycle_count;
+   bool has_indirect_job;
    bool issued;
 };
+
+static inline void
+panvk_batch_add_job(struct panvk_batch *batch, struct pan_ptr ptr,
+                    uint16_t size, enum mali_job_type type)
+{
+   struct panvk_batch_job job = {
+      .ptr = ptr,
+      .size = size,
+      .type = type,
+   };
+   util_dynarray_append(&batch->jobs, job);
+}
 
 enum panvk_cmd_event_op_type {
    PANVK_EVENT_OP_SET,

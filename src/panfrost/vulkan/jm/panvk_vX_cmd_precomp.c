@@ -79,7 +79,8 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       cfg.thread_storage = tld;
    }
 
-   util_dynarray_append(&batch->jobs, job.cpu);
+   panvk_batch_add_job(batch, job, pan_size(COMPUTE_JOB),
+                       MALI_JOB_TYPE_COMPUTE);
 
    bool job_barrier = (barrier & PANLIB_BARRIER_JM_BARRIER) != 0;
    bool suppress_prefetch =

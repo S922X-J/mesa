@@ -48,6 +48,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            binutils \
             bison \
             build-essential \
             ccache \
@@ -60,6 +61,7 @@ jobs:
             libdrm-dev \
             libelf-dev \
             libexpat1-dev \
+            libglvnd-dev \
             libllvmspirvlib-18-dev \
             libvulkan-dev \
             libwayland-bin \
@@ -101,27 +103,62 @@ jobs:
           path: |
             .ccache
             subprojects/packagecache
-          key: mesa-panvk-arm64-${{ hashFiles('meson.build', 'subprojects/*.wrap') }}
+          key: mesa-panvk-arm64-glvnd-nollvm-${{ hashFiles('meson.build', 'subprojects/*.wrap') }}
           restore-keys: |
+            mesa-panvk-arm64-glvnd-nollvm-
             mesa-panvk-arm64-
 
-      - name: Configure Mesa (panfrost + panvk Bifrost v7)
+      - name: Build host-only mesa_clc and vtn_bindgen2 (LLVM build-time only)
         shell: bash
         run: |
           set -euo pipefail
           export CC="ccache gcc"
           export CXX="ccache g++"
+          meson setup build-clc \
+            --prefix="${PWD}/clc-tools" \
+            --buildtype=release \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dopengl=false \
+            -Dmesa-clc=enabled \
+            -Dinstall-mesa-clc=true \
+            -Dmesa-clc-bundle-headers=enabled \
+            -Dllvm=enabled \
+            -Dgallium-rusticl=false \
+            -Dpanfrost-rust=false \
+            -Dbuild-tests=false
+          ninja -C build-clc install
+          ls -lh "${PWD}/clc-tools/bin/"
+
+      - name: Configure Mesa (panfrost + panvk Bifrost v7, GLVND, no runtime LLVM, LTO + Cortex-A73/A53)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="${PWD}/clc-tools/bin:${PATH}"
+          export CC="ccache gcc"
+          export CXX="ccache g++"
           meson setup build \
             --prefix=/usr/local \
             --buildtype="${MESA_BUILDTYPE}" \
+            -Db_lto=true \
+            -Dallow-broken-lto=true \
+            -Dc_args="-march=armv8-a+crc+crypto -mtune=cortex-a73.cortex-a53" \
+            -Dcpp_args="-march=armv8-a+crc+crypto -mtune=cortex-a73.cortex-a53" \
             -Dplatforms=wayland,x11 \
             -Dgallium-drivers=panfrost \
             -Dvulkan-drivers=panfrost \
             -Dglx=dri \
             -Degl=enabled \
             -Dgles2=enabled \
+            -Dglvnd=enabled \
             -Dvideo-codecs= \
-            -Dllvm=enabled \
+            -Dmesa-clc=system \
+            -Dllvm=disabled \
             -Dgallium-rusticl=false \
             -Dpanfrost-rust=false \
             -Dbuild-tests=true
@@ -139,13 +176,26 @@ jobs:
           set -euo pipefail
           meson test -C build --suite panfrost --print-errorlogs
 
-      - name: Stage install tree and create release tarball
+      - name: Stage install tree, verify GLVND/no-LLVM, and create release tarball
         shell: bash
         run: |
           set -euo pipefail
           rm -rf stage dist
           mkdir -p stage dist
           DESTDIR="${PWD}/stage" ninja -C build install
+          test -f stage/usr/local/share/glvnd/egl_vendor.d/50_mesa.json
+          for forbidden in libEGL.so libGLESv1_CM.so libGLESv2.so libGL.so libGLdispatch.so; do
+            if compgen -G "stage/usr/local/lib/aarch64-linux-gnu/${forbidden}*" >/dev/null; then
+              echo "ERROR: non-GLVND ${forbidden}* present in stage tree" >&2
+              exit 1
+            fi
+          done
+          while IFS= read -r sofile; do
+            if readelf -d "${sofile}" 2>/dev/null | grep -qE 'NEEDED.*lib(LLVM|clang)'; then
+              echo "ERROR: ${sofile} links against LLVM/Clang at runtime" >&2
+              exit 1
+            fi
+          done < <(find stage/usr/local/lib/aarch64-linux-gnu -type f -name '*.so*')
           tar -C stage -cJf dist/mesa-panvk-bifrost-v7-arm64.tar.xz .
           (cd dist && sha256sum mesa-panvk-bifrost-v7-arm64.tar.xz > SHA256SUMS)
           ls -lh dist/

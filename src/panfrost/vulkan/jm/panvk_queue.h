@@ -16,10 +16,31 @@
 
 #include "vk_queue.h"
 
+#define PANVK_JM_RESET_RING_SIZE     (2 * 1024 * 1024)
+#define PANVK_JM_RESET_RING_INFLIGHT 256
+
+struct panvk_priv_bo;
+
+struct panvk_jm_reset_inflight {
+   uint32_t end_pos;
+   uint64_t seq;
+};
+
 struct panvk_gpu_queue {
    struct vk_queue vk;
    uint32_t sync;
+   uint32_t timeline_sync;
+   uint64_t next_seq;
+   uint64_t completed_seq;
    uint32_t jm_ctx_handle;
+   struct {
+      struct panvk_priv_bo *bo;
+      uint32_t write_pos;
+      uint32_t read_pos;
+      struct panvk_jm_reset_inflight inflight[PANVK_JM_RESET_RING_INFLIGHT];
+      uint32_t inflight_head;
+      uint32_t inflight_tail;
+   } reset_ring;
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

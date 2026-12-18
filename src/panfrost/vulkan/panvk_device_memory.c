@@ -15,6 +15,7 @@
 
 #include "pan_props.h"
 
+#include "util/cache_ops.h"
 #include "util/u_atomic.h"
 #include "vk_debug_utils.h"
 #include "vk_log.h"
@@ -48,6 +49,76 @@ panvk_memory_emit_report(struct panvk_device *device,
       &device->vk, result, is_alloc, mem->vk.import_handle_type != 0,
       mem->bo->handle, mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
       (uintptr_t)(mem), heap_index);
+}
+
+static bool
+panvk_alloc_needs_contig_bo(const VkMemoryDedicatedAllocateInfo *dedicated_info,
+                            const struct wsi_memory_allocate_info *wsi_info,
+                            bool is_dmabuf_export)
+{
+   /* WSI swapchain images always need physically contiguous CMA backing on
+    * split-SoC display controllers without an IOMMU (e.g. meson-drm).
+    */
+   if (wsi_info &&
+       (!dedicated_info || dedicated_info->buffer == VK_NULL_HANDLE))
+      return true;
+
+   /* Scope DMA-BUF contiguous CMA allocations strictly to dedicated
+    * display-exportable 2D images so offscreen GPU-to-GPU DMA-BUF buffers,
+    * non-dedicated pools, 3D/MSAA/mipmapped/depth-stencil resources, and
+    * GPU-internal tiled/OPTIMAL images do not compete with video-decode CMA.
+    */
+   if (!is_dmabuf_export || !dedicated_info ||
+       dedicated_info->image == VK_NULL_HANDLE)
+      return false;
+
+   VK_FROM_HANDLE(panvk_image, image, dedicated_info->image);
+   if (image->wsi_swapchain_image)
+      return true;
+
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 ||
+       image->vk.samples != 1 ||
+       vk_format_is_depth_or_stencil(image->vk.format))
+      return false;
+
+   if (image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       image->vk.tiling != VK_IMAGE_TILING_LINEAR)
+      return false;
+
+   const uint64_t mod = image->planes[0].image.props.modifier;
+   if (mod == DRM_FORMAT_MOD_LINEAR)
+      return true;
+
+   /* Non-tiled AFBC (e.g. 32x8|SPARSE|SPLIT[|YTR]) can be scanned out directly
+    * by display controllers; tiled/SC AFBC and U-interleaved / 64K-interleaved
+    * are GPU-only offscreen layouts.
+    */
+   if (drm_is_afbc(mod) && !(mod & AFBC_FORMAT_MOD_TILED))
+      return true;
+
+   return false;
+}
+
+static inline void
+panvk_contig_flush_for_noncoherent_display(const struct panvk_device *device,
+                                           const struct pan_kmod_bo *bo,
+                                           void *cpu_ptr, size_t size)
+{
+   if (!cpu_ptr || !size)
+      return;
+
+   /* On I/O-coherent GPUs (e.g. G12B Mali-G52), contiguous scanout BOs are
+    * mapped WB-cached to avoid arm64 linear-map attribute mismatches, while
+    * the split display controller (e.g. meson-drm) may be non-coherent.
+    * Clean dirty CPU cache lines to the Point of Coherency (DC CVAC + DSB)
+    * so CPU writes are visible to non-coherent display DMA.
+    */
+   if ((bo->flags & PAN_KMOD_BO_FLAG_CONTIG) &&
+       device->kmod.dev->props.is_io_coherent &&
+       util_has_cache_ops())
+      util_flush_range(cpu_ptr, size);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -132,8 +203,8 @@ panvk_AllocateMemory(VkDevice _device,
          export_info &&
          (export_info->handleTypes &
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-      if ((wsi_info || is_dmabuf_export) &&
-          (!dedicated_info || dedicated_info->buffer == VK_NULL_HANDLE))
+      if (panvk_alloc_needs_contig_bo(dedicated_info, wsi_info,
+                                      is_dmabuf_export))
          bo_flags |= PAN_KMOD_BO_FLAG_CONTIG;
 
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
@@ -307,6 +378,9 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    }
 
    if (mem->addr.host) {
+      panvk_contig_flush_for_noncoherent_display(device, mem->bo,
+                                                 mem->addr.host,
+                                                 pan_kmod_bo_size(mem->bo));
       ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
       assert(!ret);
    }
@@ -409,6 +483,9 @@ panvk_UnmapMemory2KHR(VkDevice _device,
    VK_FROM_HANDLE(panvk_device, device, _device);
    VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
 
+   panvk_contig_flush_for_noncoherent_display(device, mem->bo, mem->addr.host,
+                                              pan_kmod_bo_size(mem->bo));
+
    if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
       void *reserved =
          os_mmap(mem->addr.host, pan_kmod_bo_size(mem->bo), PROT_NONE,
@@ -438,9 +515,15 @@ sync_memory_ranges(struct panvk_device *device, uint32_t memoryRangeCount,
 
       VK_FROM_HANDLE(panvk_device_memory, memory, r->memory);
 
-      pan_kmod_queue_bo_map_sync(
-         memory->bo, r->offset, (char *)memory->addr.host + r->offset,
-         vk_device_memory_range(&memory->vk, r->offset, r->size), type);
+      const VkDeviceSize range =
+         vk_device_memory_range(&memory->vk, r->offset, r->size);
+      void *cpu_ptr = (char *)memory->addr.host + r->offset;
+
+      if (type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH)
+         panvk_contig_flush_for_noncoherent_display(device, memory->bo, cpu_ptr,
+                                                    range);
+
+      pan_kmod_queue_bo_map_sync(memory->bo, r->offset, cpu_ptr, range, type);
    }
 
    return VK_SUCCESS;
@@ -484,6 +567,12 @@ panvk_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    assert(
       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+
+   if (memory->addr.host) {
+      panvk_contig_flush_for_noncoherent_display(device, memory->bo,
+                                                 memory->addr.host,
+                                                 pan_kmod_bo_size(memory->bo));
+   }
 
    int prime_fd = pan_kmod_bo_export(memory->bo);
    if (prime_fd < 0)

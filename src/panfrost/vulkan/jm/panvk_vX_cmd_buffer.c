@@ -62,7 +62,8 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
 
    pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_FRAGMENT, false, false, 0, 0,
                   &job_ptr, false);
-   util_dynarray_append(&batch->jobs, job_ptr.cpu);
+   panvk_batch_add_job(batch, job_ptr, pan_size(FRAGMENT_JOB),
+                       MALI_JOB_TYPE_FRAGMENT);
    return VK_SUCCESS;
 }
 
@@ -88,7 +89,8 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
          struct pan_ptr ptr = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
 
          if (ptr.gpu) {
-            util_dynarray_append(&batch->jobs, ptr.cpu);
+            panvk_batch_add_job(batch, ptr, pan_size(JOB_HEADER),
+                                MALI_JOB_TYPE_NULL);
             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NULL, false, false, 0,
                            0, &ptr, false);
          }
@@ -360,7 +362,8 @@ panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
    *job_id =
       pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, false, false,
                      0, 0, &job, false);
-   util_dynarray_append(&batch->jobs, job.cpu);
+   panvk_batch_add_job(batch, job, pan_size(WRITE_VALUE_JOB),
+                       MALI_JOB_TYPE_WRITE_VALUE);
 
    cmdbuf->state.uses_poly_heap = true;
 

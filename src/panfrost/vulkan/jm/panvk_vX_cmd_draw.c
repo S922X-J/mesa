@@ -821,7 +821,8 @@ panvk_draw_prepare_vertex_job(struct panvk_cmd_buffer *cmdbuf,
    if (!ptr.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   util_dynarray_append(&batch->jobs, ptr.cpu);
+   panvk_batch_add_job(batch, ptr, pan_size(COMPUTE_JOB),
+                       MALI_JOB_TYPE_VERTEX);
    draw->jobs.vertex = ptr;
 
    memcpy(pan_section_ptr(ptr.cpu, COMPUTE_JOB, INVOCATION), &draw->invocation,
@@ -1040,7 +1041,7 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct pan_ptr ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
-   util_dynarray_append(&batch->jobs, ptr.cpu);
+   panvk_batch_add_job(batch, ptr, pan_size(TILER_JOB), MALI_JOB_TYPE_TILER);
    draw->jobs.tiler = ptr;
 
    memcpy(pan_section_ptr(ptr.cpu, TILER_JOB, INVOCATION), &draw->invocation,
@@ -1075,7 +1076,8 @@ panvk_draw_prepare_idvs_job(struct panvk_cmd_buffer *cmdbuf,
    if (!ptr.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   util_dynarray_append(&batch->jobs, ptr.cpu);
+   panvk_batch_add_job(batch, ptr, pan_size(INDEXED_VERTEX_JOB),
+                       MALI_JOB_TYPE_INDEXED_VERTEX);
    draw->jobs.idvs = ptr;
 
    memcpy(pan_section_ptr(ptr.cpu, INDEXED_VERTEX_JOB, INVOCATION),
@@ -1126,7 +1128,8 @@ panvk_draw_prepare_vs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
       return result;
 
    if (ptr.cpu) {
-      util_dynarray_append(&batch->jobs, ptr.cpu);
+      panvk_batch_add_job(batch, ptr, pan_size(COMPUTE_JOB),
+                          MALI_JOB_TYPE_COMPUTE);
    }
 
    draw->jobs.vertex_copy_desc = ptr;
@@ -1150,7 +1153,8 @@ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
       return result;
 
    if (ptr.cpu) {
-      util_dynarray_append(&batch->jobs, ptr.cpu);
+      panvk_batch_add_job(batch, ptr, pan_size(COMPUTE_JOB),
+                          MALI_JOB_TYPE_COMPUTE);
    }
 
    draw->jobs.frag_copy_desc = ptr;
@@ -1493,6 +1497,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       return;
 
    struct panvk_batch *batch = cmdbuf->cur_batch;
+   batch->has_indirect_job = true;
    const struct vk_vertex_input_state *vi =
       cmdbuf->vk.dynamic_graphics_state.vi;
 
@@ -1560,7 +1565,8 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       unsigned write_job_id =
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, false, false,
                         0, copy_desc_job_id, &write_job, false);
-      util_dynarray_append(&batch->jobs, write_job.cpu);
+      panvk_batch_add_job(batch, write_job, pan_size(WRITE_VALUE_JOB),
+                          MALI_JOB_TYPE_WRITE_VALUE);
 
       const uint32_t index_count =
          draw->info.index.buffer_size / draw->info.index.index_size;

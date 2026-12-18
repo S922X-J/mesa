@@ -115,7 +115,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
          return;
 
       if (copy_desc_job.cpu)
-         util_dynarray_append(&batch->jobs, copy_desc_job.cpu);
+         panvk_batch_add_job(batch, copy_desc_job, pan_size(COMPUTE_JOB),
+                             MALI_JOB_TYPE_COMPUTE);
    }
 
    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
@@ -131,7 +132,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (!job.gpu)
       return;
 
-   util_dynarray_append(&batch->jobs, job.cpu);
+   panvk_batch_add_job(batch, job, pan_size(COMPUTE_JOB),
+                       MALI_JOB_TYPE_COMPUTE);
 
    if (!indirect) {
       pan_pack_work_groups_compute(
@@ -160,6 +162,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 
    unsigned indirect_dep = 0;
    if (indirect) {
+      batch->has_indirect_job = true;
       /* We redirect write to memory sink for null pointers */
       uint64_t num_work_groups_x_sysval_addr = 0x8ull << 60;
       uint64_t num_work_groups_y_sysval_addr = 0x8ull << 60;
@@ -199,8 +202,6 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
          num_work_groups_z_sysval_addr);
       indirect_dep = batch->vtc_jc.job_index;
    }
-
-   util_dynarray_append(&batch->jobs, job.cpu);
 
    unsigned copy_desc_dep =
       copy_desc_job.gpu
